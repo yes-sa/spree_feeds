@@ -1,0 +1,220 @@
+require 'countries'
+
+module SpreeFeeds
+  module Feed
+    module YesJewellery
+      # Spree 4.x based feeds
+      class BaseGenerateService
+        INVALID_PROPERTY_PREFIXES = [
+          'No finishe', 'Bez wykońc', 'Žádné doko', '{:stone=>"'
+        ].freeze
+
+        XML_KEY_MAP = {
+          'simple_type' => 'g:product_type',
+          'ores' => 'g:material',
+          'ore_color' => 'g:material_color'
+        }.freeze
+
+        def initialize(store, locale)
+          @store = store
+          @locale = locale
+        end
+
+        def call
+          puts "Generating feed for #{@store.code} (#{@locale})"
+          progress_bar = new_bar
+          xml = new_xml
+          xml.instruct! :xml, version: '1.0'
+          xml.rss('xmlns:g' => 'http://base.google.com/ns/1.0', 'xmlns:c' => 'http://base.google.com/cns/1.0', :version => '2.0') do
+            xml.channel do
+              xml.title(@store.name)
+              xml.link(@store.url)
+              xml.description(translate_description(@locale))
+              xml.language(@locale.downcase)
+              @store.products.active.in_batches(of: 1000).each do |product_batch|
+                product_batch.each do |product|
+                  xml << build_xml(product)
+                  progress_bar.increment
+                end
+              end
+            end
+            progress_bar.finish
+          end
+        end
+
+        private
+
+        def build_xml(product)
+          @locale ||= @store.default_locale
+          currency = effective_currency
+          xml_builder = new_xml
+
+          return xml_builder.target! unless product.active? && product.price_in(currency).amount?
+
+          product_body(product, currency, xml_builder)
+          xml_builder.target!
+        end
+
+        def product_body(product, currency, xml_builder)
+          raise NotImplementedError
+        end
+
+        def multi_value_properties
+          raise NotImplementedError
+        end
+
+        def valid_property_names
+          raise NotImplementedError
+        end
+
+        def default_mapping
+          XML_KEY_MAP
+        end
+
+        def new_xml
+          Builder::XmlMarkup.new
+        end
+
+        def new_bar
+          ProgressBar.create(
+            total: @store.products.active.count,
+            format: '%a %e %P% Processed: %c from %C'
+          )
+        end
+
+        def translate_description(locale)
+          {
+            en: 'Find out about new products first! Always be in the know when new products become available',
+            sk: 'Najprv sa informujte o nových produktoch! Vždy buďte informovaní, keď budú k dispozícii nové produkty',
+            cs: 'Nejprve se informujte o nových produktech! Buďte vždy informováni, když budou k dispozici nové produkty',
+            pl: 'bajojajo'
+          }[locale.to_sym]
+        end
+
+        def effective_currency
+          return 'EUR' if @locale == 'en'
+          return 'PLN' if @locale == 'pl'
+          # For backward compatibility with new store codes, e.g.:
+          # from cz.yesjewellery.com to YES-ON-DETAL-CZ
+          country_code = @store.code.include?('.') ? @store.code.split('.').first : @store.code.split('-').last.downcase
+          country = ISO3166::Country[country_code]
+          country&.currency&.iso_code
+        end
+
+        def product_has_variants?(product, currency)
+          product.variants_and_option_values(currency).any?
+        end
+
+        def price_tags_xml(xml, price_obj, product, currency)
+          if obj_on_sale(product, price_obj)
+            regular_price = "#{price_obj.compare_at_price} #{currency}"
+            xml.tag!('g:price', regular_price)
+            xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
+            # TODO: EK-433 https://yesbizuteria.atlassian.net/browse/EK-433
+            xml.tag!('g:omnibus_price', "#{price_obj.omnibus_price} #{currency}")
+          else
+            xml.tag!('g:price', "#{price_obj.amount} #{currency}")
+          end
+        end
+
+        def obj_on_sale(product, price_obj)
+          defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present? &&
+            product.taxons.where(id: promotion_ids).any?
+        end
+
+        def variant_options(variant)
+          Spree::Variants::XmlFeedOptionsPresenter.new(variant).xml_options
+        end
+
+        # @param
+        # obj [Spree::Product, Spree::Variant]
+        # currency ['EUR', 'CZK']
+        def eligible_price?(obj, currency)
+          obj.price_in(currency).amount&.positive?
+        end
+
+        def properties_xml(xml, product)
+          product.product_properties.each do |prod_prop|
+            key   = prod_prop.property.name
+            value = prod_prop.value
+            next if invalid_property?(value, key)
+
+            xml_key = default_mapping.fetch(key, "g:#{key}")
+
+            if multi_value_properties.include?(key) && value.include?(',')
+              value.split(',').map(&:strip).each do |individual_value|
+                xml.tag!(xml_key, individual_value)
+              end
+            else
+              xml.tag!(xml_key, value)
+            end
+          end
+        end
+
+        def variants_to_feed(all_variants)
+          unique_variants = all_variants.uniq(&:sku)
+          variants_with_images(unique_variants, all_variants)
+        end
+
+        def variants_with_images(unique_variants, all_variants)
+          unique_variants.map do |variant|
+            preferred_variant = find_preferred_variant(all_variants, variant)
+            ensure_image_attached(preferred_variant, unique_variants)
+            preferred_variant
+          end
+        end
+
+        def find_preferred_variant(all_variants, variant)
+          all_variants.find { |x| x.sku == variant.sku && x.in_stock? } || variant
+        end
+
+        def ensure_image_attached(variant, fallback_pool)
+          return if image_present?(variant)
+
+          fallback_image = find_any_image(fallback_pool)
+          return unless fallback_image
+
+          variant.public_metadata['images'] ||= []
+          variant.public_metadata['images'] << fallback_image
+        end
+
+        def image_present?(variant)
+          variant.public_metadata&.dig('images', 0, 'url')
+        end
+
+        def find_any_image(variants)
+          variants.each do |v|
+            image = v.public_metadata&.dig('images', 0)
+            return image if image&.dig('url')
+          end
+          nil
+        end
+
+        def invalid_value?(value)
+          INVALID_PROPERTY_PREFIXES.any? { |prefix| value.start_with?(prefix) }
+        end
+
+        def invalid_property?(value, key)
+          value.blank? || valid_property_names.exclude?(key) || invalid_value?(value)
+        end
+
+        def promotion_ids
+          @promotion_ids ||= ENV['PROMOTIONS_TAXON_IDS'].split(',').map(&:to_i)
+        end
+
+        # @param
+        # obj [Spree::Product, Spree::Variant]
+        # index [Integer]
+        def image_url(obj, index)
+          obj.public_metadata&.fetch('images', nil)&.fetch(index, nil)&.fetch('url', nil)
+        end
+
+        # @param
+        # obj [Spree::Product, Spree::Variant]
+        def gtin(obj)
+          obj.public_metadata.fetch('gtin', nil)
+        end
+      end
+    end
+  end
+end

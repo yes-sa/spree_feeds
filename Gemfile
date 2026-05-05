@@ -12,7 +12,11 @@ elsif ENV['DB'] == 'postgres'
 else
   gem 'sqlite3'
 end
-
+gem 'ruby-progressbar'
 gem 'propshaft'
+gem 'builder'
+gem 'factory_bot_rails', '~> 6.4', '>= 6.4.4'
+gem 'faker', '~> 3.5', '>= 3.5.1'
+gem 'ffaker', '~> 2.23'
 
 gemspec

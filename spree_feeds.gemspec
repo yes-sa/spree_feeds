@@ -21,5 +21,9 @@ Gem::Specification.new do |s|
   s.requirements << 'none'
 
   s.add_dependency 'spree'
+  s.add_dependency 'rails', '>= 7.2'
+  s.add_dependency 'ruby-progressbar'
+  s.add_dependency 'aws-sdk-s3'
+  s.add_dependency 'rspec-rails'
   s.add_development_dependency 'spree_dev_tools'
 end
