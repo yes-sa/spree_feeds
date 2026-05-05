@@ -11,10 +11,12 @@ namespace :products do
       feed_name = 'luigi'
       stores(args).each do |store|
         store.supported_locales_list.map(&:downcase).each do |locale|
-          filepath = filepath(store, locale, feed_name)
-          xml = generate_new_feed(store, locale, feed_name)
-          create_tmp_feed_file(xml, feed_name, filepath)
-          upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          I18n.with_locale(locale) do
+            filepath = filepath(store, locale, feed_name)
+            xml = generate_new_feed(store, locale, feed_name)
+            create_tmp_feed_file(xml, feed_name, filepath)
+            upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          end
         end
       end
     end
@@ -26,10 +28,12 @@ namespace :products do
       feed_name = 'meta'
       stores(args).each do |store|
         store.supported_locales_list.map(&:downcase).each do |locale|
-          filepath = filepath(store, locale, feed_name)
-          xml = generate_new_feed(store, locale, feed_name)
-          create_tmp_feed_file(xml, feed_name, filepath)
-          upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          I18n.with_locale(locale) do
+            filepath = filepath(store, locale, feed_name)
+            xml = generate_new_feed(store, locale, feed_name)
+            create_tmp_feed_file(xml, feed_name, filepath)
+            upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          end
         end
       end
     end
@@ -41,10 +45,12 @@ namespace :products do
       feed_name = 'synerise'
       stores(args).each do |store|
         store.supported_locales_list.map(&:downcase).each do |locale|
-          filepath = filepath(store, locale, feed_name)
-          xml = generate_new_feed(store, locale, feed_name)
-          create_tmp_feed_file(xml, feed_name, filepath)
-          upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          I18n.with_locale(locale) do
+            filepath = filepath(store, locale, feed_name)
+            xml = generate_new_feed(store, locale, feed_name)
+            create_tmp_feed_file(xml, feed_name, filepath)
+            upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          end
         end
       end
     end
@@ -56,10 +62,12 @@ namespace :products do
       feed_name = 'trustmate'
       stores(args).each do |store|
         store.supported_locales_list.map(&:downcase).each do |locale|
-          filepath = filepath(store, locale, feed_name)
-          xml = generate_new_feed(store, locale, feed_name)
-          create_tmp_feed_file(xml, feed_name, filepath)
-          upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          I18n.with_locale(locale) do
+            filepath = filepath(store, locale, feed_name)
+            xml = generate_new_feed(store, locale, feed_name)
+            create_tmp_feed_file(xml, feed_name, filepath)
+            upload ? upload_file_to_bucket(filepath) : Rails.logger.debug("Upload set to #{args[:upload]}, skipping")
+          end
         end
       end
     end

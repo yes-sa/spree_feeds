@@ -1,4 +1,16 @@
 module FeedRakeHelper
+  # Applications for which feeds can be generated.
+  def app_namespace
+    case Rails.application.class.module_parent.name
+    when 'Verona'
+      'VeronaPl'
+    when 'YesSpree'
+      'YesJewellery'
+    else
+      raise _("Unknown application: #{Rails.application.class.module_parent.name}")
+    end
+  end
+
   def translate_description(locale)
     {
       en: 'Find out about new products first! Always be in the know when new products become available',
@@ -17,18 +29,7 @@ module FeedRakeHelper
   end
 
   def generate_new_feed(store, locale, feed)
-    case feed
-    when 'meta'
-      "SpreeFeeds::Feed::#{app_namespace}::MetaService".constantize.new(store, locale).call
-    when 'luigi'
-      "SpreeFeeds::Feed::#{app_namespace}::LuigiService".constantize.new(store, locale).call
-    when 'synerise'
-      "SpreeFeeds::Feed::#{app_namespace}::SyneriseService".constantize.new(store, locale).call
-    when 'trustmate'
-      "SpreeFeeds::Feed::#{app_namespace}::TrustmateService".constantize.new(store, locale).call
-    else
-      raise _('Unknown feed type')
-    end
+    "SpreeFeeds::Feed::#{app_namespace}::#{feed.capitalize}Service".constantize.new(store, locale).call
   rescue NameError => e
     raise NotImplementedError, "Not implemented feed type: #{feed}, for this application: #{app_namespace}"
   end
@@ -44,15 +45,5 @@ module FeedRakeHelper
 
   def cast_boolean(arg)
     ActiveModel::Type::Boolean.new.cast(arg)
-  end
-
-  def app_namespace
-    case Rails.application.class.module_parent.name
-    when 'Verona'
-      'VeronaPl'
-    when 'YesSpree'
-      'YesJewellery'
-    else raise _('Unknown application')
-    end
   end
 end

@@ -4,12 +4,12 @@ module SpreeFeeds
       class SyneriseService < BaseGenerateService
         private
 
-        VALID_PROPERTY_NAMES = %w[
+        VALID_METAFIELD_DEFINITIONS_KEYS = %w[
         simple_type ores ore_color finish finish_color stones
-        color for_whom themes style occasion mass collection quality fineness tangle_type earring_clasp
+        color for_whom themes style occasion collection quality fineness tangle_type earring_clasp rozmiar
       ].freeze
 
-        MULTI_VALUE_PROPERTIES = %w[
+        MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS = %w[
         ores stones for_whom themes style occasion
       ].freeze
 
@@ -25,7 +25,8 @@ module SpreeFeeds
             elsif eligible_price?(product, currency)
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
-                properties_xml(xml, product)
+                metafields_xml(xml, product)
+                additional_categories(xml, product)
               end
             end
           end
@@ -38,7 +39,8 @@ module SpreeFeeds
             xml_builder.item do |xml|
               variant_xml(xml, variant, product, currency)
               variant_options_xml(xml, variant)
-              properties_xml(xml, product)
+              metafields_xml(xml, product)
+              additional_categories(xml, product)
             end
           end
         end
@@ -80,34 +82,17 @@ module SpreeFeeds
 
         def variant_options_xml(xml, variant)
           variant_options(variant).each_with_index do |ops, _index|
-            option_name = ops.option_type.presentation_en.downcase.parameterize(separator: '_')
+            next if ops.name.blank?
+            option_name = ops.option_type.name.downcase.parameterize(separator: '_')
             tag_name = "g:#{option_name}"
             if ops.option_type.name == 'color'
               xml.tag!(tag_name, ops.name)
               xml.tag!("c:custom_label_#{option_name}", ops.name)
-            elsif ops.option_type.presentation_en.downcase == 'size'
+            elsif ops.option_type.name.downcase == 'size'
               xml.tag!(tag_name, ops.presentation)
             else
-              xml.tag!(tag_name, ops.presentation)
-              xml.tag!("c:custom_label_#{option_name}", ops.presentation)
-            end
-          end
-        end
-
-        def properties_xml(xml, product)
-          product.product_properties.each do |prod_prop|
-            key   = prod_prop.property.name
-            value = prod_prop.value
-            next if invalid_property?(value, key)
-
-            xml_key = default_mapping.fetch(key, "c:#{key}")
-
-            if multi_value_properties.include?(key) && value.include?(',')
-              value.split(',').map(&:strip).each do |individual_value|
-                xml.tag!(xml_key, individual_value)
-              end
-            else
-              xml.tag!(xml_key, value)
+              xml.tag!(tag_name, ops.name)
+              xml.tag!("c:custom_label_#{option_name}", ops.name)
             end
           end
         end
@@ -123,11 +108,11 @@ module SpreeFeeds
         end
 
         def valid_property_names
-          VALID_PROPERTY_NAMES
+          VALID_METAFIELD_DEFINITIONS_KEYS
         end
 
         def multi_value_properties
-          MULTI_VALUE_PROPERTIES
+          MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS
         end
 
         def default_mapping
