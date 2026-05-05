@@ -149,14 +149,14 @@ module SpreeFeeds
             value = prod_prop[:value]
             next if invalid_property?(value, key)
 
-            xml_key = default_mapping.fetch(key, "g:#{key}")
+            xml_key = default_mapping.fetch(key, "c:#{key}")
 
             if multi_value_properties.include?(key) && value.include?(',')
               value.split(',').map(&:strip).each do |individual_value|
-                xml.tag!(xml_key, individual_value)
+                xml.tag!(xml_key, individual_value.capitalize)
               end
             else
-              xml.tag!(xml_key, value)
+              xml.tag!(xml_key, value.capitalize)
             end
           end
         end
