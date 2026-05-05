@@ -1,14 +1,7 @@
 source 'https://rubygems.org'
 
 gem 'rails-controller-testing'
-
-spree_opts = if ENV['SPREE_PATH']
-                { 'path': ENV['SPREE_PATH'] }
-             else
-                { 'github': 'spree/spree', 'branch': 'main', 'glob': 'spree/**/*.gemspec' }
-             end
-gem 'spree', spree_opts
-gem 'spree_admin', spree_opts
+gem 'spree'
 
 gem 'spree_dev_tools', '>= 0.6.0.rc1'
 
@@ -19,7 +12,11 @@ elsif ENV['DB'] == 'postgres'
 else
   gem 'sqlite3'
 end
-
+gem 'ruby-progressbar'
 gem 'propshaft'
+gem 'builder'
+gem 'factory_bot_rails', '~> 6.4', '>= 6.4.4'
+gem 'faker', '~> 3.5', '>= 3.5.1'
+gem 'ffaker', '~> 2.23'
 
 gemspec
