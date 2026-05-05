@@ -1,5 +1,3 @@
 ---
 en:
-  spree:
-    feeds:
-      hello: Hello SpreeFeeds
+  brand_name: Implement this on the app side

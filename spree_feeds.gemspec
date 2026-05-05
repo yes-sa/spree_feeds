@@ -20,9 +20,10 @@ Gem::Specification.new do |s|
   s.require_path = 'lib'
   s.requirements << 'none'
 
-  spree_version = '>= 5.4.0.beta'
-  s.add_dependency 'spree', spree_version
-  s.add_dependency 'spree_admin', spree_version
-
+  s.add_dependency 'spree'
+  s.add_dependency 'rails', '>= 7.2'
+  s.add_dependency 'ruby-progressbar'
+  s.add_dependency 'aws-sdk-s3'
+  s.add_dependency 'rspec-rails'
   s.add_development_dependency 'spree_dev_tools'
 end
