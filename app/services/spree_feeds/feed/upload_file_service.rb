@@ -30,7 +30,6 @@ module SpreeFeeds
       end
 
       def s3_client
-        debugger
         Aws::S3::Client.new(
           region:,
           access_key_id:,
