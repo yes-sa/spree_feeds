@@ -118,10 +118,11 @@ module SpreeFeeds
         def price_tags_xml(xml, price_obj, product, currency)
           if obj_on_sale(product, price_obj)
             regular_price = "#{price_obj.compare_at_price} #{currency}"
+            omnibus_price = price_obj.variant&.public_metadata&.fetch("omnibus_directive_price", nil)
             xml.tag!('g:price', regular_price)
             xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
             # TODO: EK-433 https://yesbizuteria.atlassian.net/browse/EK-433
-            xml.tag!('g:omnibus_price', "#{price_obj.omnibus_price} #{currency}")
+            xml.tag!('g:omnibus_price', "#{omnibus_price} #{currency}")
           else
             xml.tag!('g:price', "#{price_obj.amount} #{currency}")
           end
