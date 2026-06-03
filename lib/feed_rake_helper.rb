@@ -31,7 +31,9 @@ module FeedRakeHelper
   def generate_new_feed(store, locale, feed)
     "SpreeFeeds::Feed::#{app_namespace}::#{feed.capitalize}Service".constantize.new(store, locale).call
   rescue NameError => e
-    raise NotImplementedError, "Not implemented feed type: #{feed}, for this application: #{app_namespace}"
+    raise NotImplementedError, "Not implemented feed type: #{feed.capitalize}, for this application: #{app_namespace}"
+  rescue StandardError => e
+    raise StandardError, "Unknown error generating feed: #{e.message}. #{app_namespace}, #{feed.capitalize}"
   end
 
   def stores(args)

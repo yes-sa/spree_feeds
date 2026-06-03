@@ -127,9 +127,15 @@ module SpreeFeeds
           end
         end
 
+        # We display all sale objects unless we want to whitelist only products
+        # with taxons defined in ENV['PROMOTIONS_TAXON_IDS']
         def obj_on_sale(product, price_obj)
-          defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present? &&
-            product.taxons.where(id: promotion_ids).any?
+          if promotion_ids.present?
+            defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present? &&
+              product.taxons.where(id: promotion_ids).any?
+          else
+            defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present?
+          end
         end
 
         def variant_options(variant)
@@ -239,7 +245,7 @@ module SpreeFeeds
         end
 
         def promotion_ids
-          @promotion_ids ||= ENV['PROMOTIONS_TAXON_IDS'].split(',').map(&:to_i)
+          @promotion_ids ||= ENV['PROMOTIONS_TAXON_IDS']&.split(',')&.map(&:to_i)
         end
 
         # @param
