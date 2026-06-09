@@ -7,7 +7,7 @@ module SpreeFeeds
         VALID_METAFIELD_DEFINITIONS_KEYS = %w[
         simple_type ores ore_color finish finish_color stones
         color for_whom themes style occasion collection quality milessimal_fineness tangle_type earring_clasp rozmiar
-        possible_engraver metal
+        possible_engraver metal days_completion_time
       ].freeze
 
         MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS = %w[
@@ -59,7 +59,6 @@ module SpreeFeeds
           xml.tag!('g:sku', variant.sku)
           xml.tag!('c:model_sku', model_sku(variant.sku))
           xml.tag!('g:item_group_id', "#{@store.id}-#{product.id}")
-          xml.tag!('c:completion_days', variant.public_metadata['days_completion_time']) unless variant.public_metadata['days_completion_time'].blank?
 
           dimensions(variant, xml)
         end
@@ -77,7 +76,6 @@ module SpreeFeeds
           price_tags_xml(xml, product.price_in(currency), product, currency)
           xml.tag!('g:sku', product.sku)
           xml.tag!('c:model_sku', model_sku(product.sku))
-          xml.tag!('c:completion_days', product.master.public_metadata['days_completion_time']) unless product.master.public_metadata['days_completion_time'].blank?
 
           dimensions(product, xml)
         end

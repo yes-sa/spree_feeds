@@ -13,8 +13,11 @@ module SpreeFeeds
           'simple_type' => 'g:product_type',
           'ores' => 'g:metal',
           'ore_color' => 'g:metal',
-          'milessimal_fineness' => 'g:fineness',
-          'possible_engraver' => 'g:engraver'
+          'milessimal_fineness' => 'c:fineness',
+          'possible_engraver' => 'c:engraver',
+          'days_completion_time' => 'c:completion_days',
+          'stone' => 'g:stone',
+          'style' => 'g:style',
         }.freeze
 
         def initialize(store, locale)
@@ -178,7 +181,7 @@ module SpreeFeeds
 
             if multi_value_properties.include?(key) && value.include?(',')
               value.split(',').map(&:strip).each do |individual_value|
-                next if individual_value.empty?
+                next if individual_value.blank?
 
                 xml.tag!(xml_key, individual_value.capitalize)
               end
@@ -186,18 +189,19 @@ module SpreeFeeds
               value.each do |individual_value|
                 if individual_value.is_a?(Hash)
                   individual_value.each do |k, v|
-                    next if individual_value.empty?
+                    next if v.blank?
+                    xml_key = default_mapping.fetch(k, "c:#{k}")
 
-                    xml.tag!(k, v.capitalize)
+                    xml.tag!(xml_key, v.capitalize)
                   end
                 else
-                  next if individual_value.empty?
+                  next if individual_value.blank?
 
                   xml.tag!(xml_key, individual_value.capitalize)
                 end
               end
             else
-              next if value.is_a?(Array) || value.nil?
+              next if value.is_a?(Array) || value.blank?
 
               xml.tag!(xml_key, value.capitalize)
             end
