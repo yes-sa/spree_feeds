@@ -11,8 +11,10 @@ module SpreeFeeds
 
         XML_KEY_MAP = {
           'simple_type' => 'g:product_type',
-          'ores' => 'g:material',
-          'ore_color' => 'g:material_color'
+          'ores' => 'g:metal',
+          'ore_color' => 'g:metal',
+          'milessimal_fineness' => 'g:fineness',
+          'possible_engraver' => 'g:engraver'
         }.freeze
 
         def initialize(store, locale)
@@ -168,6 +170,40 @@ module SpreeFeeds
           end
         end
 
+        def public_metadata_xml(xml, product)
+          product.public_metadata&.each do |key, value|
+            next if invalid_property?(value, key)
+
+            xml_key = default_mapping.fetch(key, "c:#{key}")
+
+            if multi_value_properties.include?(key) && value.include?(',')
+              value.split(',').map(&:strip).each do |individual_value|
+                next if individual_value.empty?
+
+                xml.tag!(xml_key, individual_value.capitalize)
+              end
+            elsif multi_value_properties.include?(key)
+              value.each do |individual_value|
+                if individual_value.is_a?(Hash)
+                  individual_value.each do |k, v|
+                    next if individual_value.empty?
+
+                    xml.tag!(k, v.capitalize)
+                  end
+                else
+                  next if individual_value.empty?
+
+                  xml.tag!(xml_key, individual_value.capitalize)
+                end
+              end
+            else
+              next if value.is_a?(Array) || value.nil?
+
+              xml.tag!(xml_key, value.capitalize)
+            end
+          end
+        end
+
         def variants_to_feed(all_variants)
           unique_variants = all_variants.uniq(&:sku)
           variants_with_images(unique_variants, all_variants)
@@ -229,20 +265,41 @@ module SpreeFeeds
               key = tag_name.split('/').first
               value = tag_name.split('/').second
               next if key.blank? || value.blank?
-
+              if ['true', 'false'].include?(value.downcase)
+                value = value.to_b ? 1 : 0
+              end
               { key: key, value: value.to_s }
             end.compact
           end
 
-          result.merge!(mapped_tags)
+          result.merge(mapped_tags) do |_id, result_tags, mapped_tags|
+            result_tags + mapped_tags
+          end
         end
 
         def invalid_value?(value)
-          INVALID_PROPERTY_PREFIXES.any? { |prefix| value.start_with?(prefix) }
+          if value.is_a?(Hash)
+            value.values.reject do |v|
+              INVALID_PROPERTY_PREFIXES.any? { |prefix| v.start_with?(prefix) }
+            end
+          else
+            INVALID_PROPERTY_PREFIXES.any? { |prefix| value.start_with?(prefix) }
+          end
         end
 
         def invalid_property?(value, key)
-          value.blank? || value == 'nil' || valid_property_names.exclude?(key) || invalid_value?(value)
+          return true if value.blank? || value == 'nil' || valid_property_names.exclude?(key)
+
+          case value.class.name
+          when 'String'
+            return true if invalid_value?(value)
+          when 'Array'
+            return true unless value.reject{ |v| invalid_value?(v)}.empty?
+          when 'Hash'
+            return true if value.values.reject{ |v| invalid_value?(v)}.empty?
+          end
+
+          false
         end
 
         def promotion_ids
