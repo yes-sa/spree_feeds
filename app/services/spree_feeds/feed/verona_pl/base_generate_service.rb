@@ -18,6 +18,7 @@ module SpreeFeeds
           'days_completion_time' => 'c:completion_days',
           'stone' => 'g:stone',
           'style' => 'g:style',
+          'themes' => 'g:themes'
         }.freeze
 
         def initialize(store, locale)
@@ -33,9 +34,9 @@ module SpreeFeeds
           xml.instruct! :xml, version: '1.0'
           xml.rss('xmlns:g' => 'http://base.google.com/ns/1.0', 'xmlns:c' => 'http://base.google.com/cns/1.0', :version => '2.0') do
             xml.channel do
-              xml.title(@store.name)
-              xml.link(@store.url)
-              xml.description(translate_description(@locale))
+              xml.title("<![CDATA[ #{@store.name} ]]>")
+              xml.link(@store.storefront_url)
+              xml.description("<![CDATA[ #{translate_description(@locale)} ]]>")
               xml.language(@locale.downcase)
               @store.products.active.in_batches(of: 1000).each do |product_batch|
                 @metafields_with_keys = fetch_metafield_properties(product_batch)
@@ -249,6 +250,7 @@ module SpreeFeeds
 
         def fetch_metafield_properties(products)
           product_ids = products.map(&:id)
+          variants_ids = products.flat_map(&:variants).map(&:id)
           rows = ::Spree::Metafield
                    .where(resource_id: product_ids)
                    .joins(:metafield_definition)
