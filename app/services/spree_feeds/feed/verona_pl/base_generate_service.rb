@@ -34,9 +34,9 @@ module SpreeFeeds
           xml.instruct! :xml, version: '1.0'
           xml.rss('xmlns:g' => 'http://base.google.com/ns/1.0', 'xmlns:c' => 'http://base.google.com/cns/1.0', :version => '2.0') do
             xml.channel do
-              xml.title("<![CDATA[ #{@store.name} ]]>")
+              xml.title(@store.name)
               xml.link(@store.storefront_url)
-              xml.description("<![CDATA[ #{translate_description(@locale)} ]]>")
+              xml.description(translate_description(@locale))
               xml.language(@locale.downcase)
               @store.products.active.in_batches(of: 1000).each do |product_batch|
                 @metafields_with_keys = fetch_metafield_properties(product_batch)
@@ -324,8 +324,13 @@ module SpreeFeeds
         def gtin(obj)
           obj.public_metadata.fetch('gtin', nil)
         end
+
+        def wrap_cdata(value)
+          return if value.blank?
+
+          "<![CDATA[ #{value} ]]>"
+        end
       end
     end
-
   end
 end
