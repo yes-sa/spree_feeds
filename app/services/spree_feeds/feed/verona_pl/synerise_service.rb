@@ -50,7 +50,7 @@ module SpreeFeeds
           xml.tag!('g:brand', I18n.t('brand_name'))
           xml.tag!('g:gender', 'unisex')
           xml.tag!('title', wrap_cdata(product.name))
-          xml.tag!('link', wrap_cdata("#{@store.storefront_url}/#{@locale}/p/#{slug}"))
+          xml.tag!('link', wrap_cdata("#{@store.storefront_url}/#{@locale}/products/#{slug}"))
           xml.tag!('description', wrap_cdata(product.description))
           xml.tag!('g:image_link', image_url(variant, 0))
           xml.tag!('g:hover_image_link', image_url(variant, 1))
