@@ -18,7 +18,7 @@ module SpreeFeeds
       private
 
       def bucket_name
-        ENV['S3_PRODUCT_FEED_BUCKET']
+        ENV['S3_PRODUCT_FEED_BUCKET'] || ENV['R2_BUCKET']
       end
 
       def object_key
@@ -31,11 +31,26 @@ module SpreeFeeds
 
       def s3_client
         Aws::S3::Client.new(
-          region: ENV['S3_PRODUCT_FEED_AWS_REGION'],
-          access_key_id: ENV['S3_PRODUCT_FEED_AWS_ACCESS_KEY_ID'],
-          secret_access_key: ENV['S3_PRODUCT_FEED_AWS_SECRET_KEY']
+          region:,
+          access_key_id:,
+          secret_access_key:,
+          endpoint: ENV['R2_ENDPOINT']
         )
       end
+
+      def region
+        ENV['R2_REGION'] || ENV['S3_PRODUCT_FEED_AWS_REGION']
+      end
+
+      def access_key_id
+        ENV['R2_ACCESS_KEY_ID'] || ENV['S3_PRODUCT_FEED_AWS_ACCESS_KEY_ID']
+      end
+
+      def secret_access_key
+        ENV['R2_SECRET_ACCESS_KEY'] || ENV['S3_PRODUCT_FEED_AWS_SECRET_KEY']
+      end
+
+
 
       def object_uploaded?(file)
         response = s3_client.put_object(

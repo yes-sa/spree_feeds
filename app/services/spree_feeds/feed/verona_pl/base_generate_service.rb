@@ -11,8 +11,14 @@ module SpreeFeeds
 
         XML_KEY_MAP = {
           'simple_type' => 'g:product_type',
-          'ores' => 'g:material',
-          'ore_color' => 'g:material_color'
+          'ores' => 'g:metal',
+          'ore_color' => 'g:metal',
+          'milessimal_fineness' => 'c:fineness',
+          'possible_engraver' => 'c:engraver',
+          'days_completion_time' => 'c:completion_days',
+          'stone' => 'g:stone',
+          'style' => 'g:style',
+          'themes' => 'g:themes'
         }.freeze
 
         def initialize(store, locale)
@@ -29,7 +35,7 @@ module SpreeFeeds
           xml.rss('xmlns:g' => 'http://base.google.com/ns/1.0', 'xmlns:c' => 'http://base.google.com/cns/1.0', :version => '2.0') do
             xml.channel do
               xml.title(@store.name)
-              xml.link(@store.url)
+              xml.link(@store.storefront_url)
               xml.description(translate_description(@locale))
               xml.language(@locale.downcase)
               @store.products.active.in_batches(of: 1000).each do |product_batch|
@@ -118,18 +124,25 @@ module SpreeFeeds
         def price_tags_xml(xml, price_obj, product, currency)
           if obj_on_sale(product, price_obj)
             regular_price = "#{price_obj.compare_at_price} #{currency}"
+            omnibus_price = price_obj.variant&.public_metadata&.fetch("omnibus_directive_price", nil)
             xml.tag!('g:price', regular_price)
             xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
             # TODO: EK-433 https://yesbizuteria.atlassian.net/browse/EK-433
-            xml.tag!('g:omnibus_price', "#{price_obj.omnibus_price} #{currency}")
+            xml.tag!('g:omnibus_price', "#{omnibus_price} #{currency}")
           else
             xml.tag!('g:price', "#{price_obj.amount} #{currency}")
           end
         end
 
+        # We display all sale objects unless we want to whitelist only products
+        # with taxons defined in ENV['PROMOTIONS_TAXON_IDS']
         def obj_on_sale(product, price_obj)
-          defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present? &&
-            product.taxons.where(id: promotion_ids).any?
+          if promotion_ids.present?
+            defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present? &&
+              product.taxons.where(id: promotion_ids).any?
+          else
+            defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present?
+          end
         end
 
         def variant_options(variant)
@@ -156,6 +169,41 @@ module SpreeFeeds
                 xml.tag!(xml_key, individual_value.capitalize)
               end
             else
+              xml.tag!(xml_key, value.capitalize)
+            end
+          end
+        end
+
+        def public_metadata_xml(xml, product)
+          product.public_metadata&.each do |key, value|
+            next if invalid_property?(value, key)
+
+            xml_key = default_mapping.fetch(key, "c:#{key}")
+
+            if multi_value_properties.include?(key) && value.include?(',')
+              value.split(',').map(&:strip).each do |individual_value|
+                next if individual_value.blank?
+
+                xml.tag!(xml_key, individual_value.capitalize)
+              end
+            elsif multi_value_properties.include?(key)
+              value.each do |individual_value|
+                if individual_value.is_a?(Hash)
+                  individual_value.each do |k, v|
+                    next if v.blank?
+                    xml_key = default_mapping.fetch(k, "c:#{k}")
+
+                    xml.tag!(xml_key, v.capitalize)
+                  end
+                else
+                  next if individual_value.blank?
+
+                  xml.tag!(xml_key, individual_value.capitalize)
+                end
+              end
+            else
+              next if value.is_a?(Array) || value.blank?
+
               xml.tag!(xml_key, value.capitalize)
             end
           end
@@ -202,6 +250,7 @@ module SpreeFeeds
 
         def fetch_metafield_properties(products)
           product_ids = products.map(&:id)
+          variants_ids = products.flat_map(&:variants).map(&:id)
           rows = ::Spree::Metafield
                    .where(resource_id: product_ids)
                    .joins(:metafield_definition)
@@ -222,24 +271,45 @@ module SpreeFeeds
               key = tag_name.split('/').first
               value = tag_name.split('/').second
               next if key.blank? || value.blank?
-
+              if ['true', 'false'].include?(value.downcase)
+                value = value.to_b ? 1 : 0
+              end
               { key: key, value: value.to_s }
             end.compact
           end
 
-          result.merge!(mapped_tags)
+          result.merge(mapped_tags) do |_id, result_tags, mapped_tags|
+            result_tags + mapped_tags
+          end
         end
 
         def invalid_value?(value)
-          INVALID_PROPERTY_PREFIXES.any? { |prefix| value.start_with?(prefix) }
+          if value.is_a?(Hash)
+            value.values.reject do |v|
+              INVALID_PROPERTY_PREFIXES.any? { |prefix| v.start_with?(prefix) }
+            end
+          else
+            INVALID_PROPERTY_PREFIXES.any? { |prefix| value.start_with?(prefix) }
+          end
         end
 
         def invalid_property?(value, key)
-          value.blank? || value == 'nil' || valid_property_names.exclude?(key) || invalid_value?(value)
+          return true if value.blank? || value == 'nil' || valid_property_names.exclude?(key)
+
+          case value.class.name
+          when 'String'
+            return true if invalid_value?(value)
+          when 'Array'
+            return true unless value.reject{ |v| invalid_value?(v)}.empty?
+          when 'Hash'
+            return true if value.values.reject{ |v| invalid_value?(v)}.empty?
+          end
+
+          false
         end
 
         def promotion_ids
-          @promotion_ids ||= ENV['PROMOTIONS_TAXON_IDS'].split(',').map(&:to_i)
+          @promotion_ids ||= ENV['PROMOTIONS_TAXON_IDS']&.split(',')&.map(&:to_i)
         end
 
         # @param
@@ -254,8 +324,13 @@ module SpreeFeeds
         def gtin(obj)
           obj.public_metadata.fetch('gtin', nil)
         end
+
+        def wrap_cdata(value)
+          return if value.blank?
+
+          "<![CDATA[ #{value} ]]>"
+        end
       end
     end
-
   end
 end

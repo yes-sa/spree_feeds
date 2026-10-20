@@ -21,11 +21,18 @@ This is a Feeds extension for [Spree Commerce](https://spreecommerce.org), an op
   If your server was running, restart it so that it can find the assets properly.
 
 ## Required environment variables
+FRONT_URL: '', and:
+### if aws is used:
 S3_PRODUCT_FEED_BUCKET: ''\
 S3_PRODUCT_FEED_AWS_REGION: ''\
 S3_PRODUCT_FEED_AWS_ACCESS_KEY_ID: ''\
 S3_PRODUCT_FEED_AWS_SECRET_KEY: ''\
-FRONT_URL: ''
+### if cloudflare is used:
+R2_BUCKET: ''\
+R2_ENDPOINT: ''\
+R2_SECRECT_ACCESS_KEY: ''\
+R2_ACCESS_KEY_ID: ''\
+R2_REGION: ''
 
 ## Developing
 
