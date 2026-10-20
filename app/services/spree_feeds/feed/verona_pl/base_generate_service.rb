@@ -250,36 +250,43 @@ module SpreeFeeds
 
         def fetch_metafield_properties(products)
           product_ids = products.map(&:id)
-          variants_ids = products.flat_map(&:variants).map(&:id)
-          rows = ::Spree::Metafield
-                   .where(resource_id: product_ids)
-                   .joins(:metafield_definition)
-                   .pluck(
-                     'spree_metafields.resource_id',
-                     'spree_metafield_definitions.key',
-                     'spree_metafields.value'
-                   )
+          metafields = metafield_attributes(product_ids)
+          tags = tag_attributes(product_ids)
 
-          result = rows.group_by(&:first).transform_values do |entries|
-            entries.map do |(_, key, value)|
+          metafields.merge(tags) do |_product_id, metafield_values, tag_values|
+            metafield_values + tag_values
+          end
+        end
+
+        def metafield_attributes(product_ids)
+          ::Spree::Metafield
+            .where(resource_id: product_ids)
+            .joins(:metafield_definition)
+            .pluck(
+              'spree_metafields.resource_id',
+              'spree_metafield_definitions.key',
+              'spree_metafields.value'
+            )
+            .group_by(&:first)
+            .transform_values do |entries|
+              entries.map { |(_, key, value)| { key: key, value: value.to_s } }
+            end
+        end
+
+        def tag_attributes(product_ids)
+          tag_rows = ActsAsTaggableOn::Tagging
+                     .where(taggable_id: product_ids)
+                     .joins(:tag)
+                     .pluck('spree_taggings.taggable_id', 'spree_tags.name')
+
+          tag_rows.group_by(&:first).transform_values do |entries|
+            entries.filter_map do |(_, tag_name)|
+              key, separator, value = tag_name.partition('/')
+              next if separator.blank? || key.blank? || value.blank?
+
+              value = ActiveModel::Type::Boolean.new.cast(value) ? 1 : 0 if %w[true false].include?(value.downcase)
               { key: key, value: value.to_s }
             end
-          end
-          tags = ActsAsTaggableOn::Tagging.where(taggable_id: product_ids).joins(:tag).pluck('spree_taggings.taggable_id', 'spree_tags.name')
-          mapped_tags = tags.group_by(&:first).transform_values do |entries|
-            entries.map do |(_, tag_name)|
-              key = tag_name.split('/').first
-              value = tag_name.split('/').second
-              next if key.blank? || value.blank?
-              if ['true', 'false'].include?(value.downcase)
-                value = value.to_b ? 1 : 0
-              end
-              { key: key, value: value.to_s }
-            end.compact
-          end
-
-          result.merge(mapped_tags) do |_id, result_tags, mapped_tags|
-            result_tags + mapped_tags
           end
         end
 
