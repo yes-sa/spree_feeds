@@ -56,7 +56,8 @@ module SpreeFeeds
           xml.tag!('g:sku', variant.sku)
           xml.tag!('c:model_sku', model_sku(variant.sku))
           xml.tag!('g:item_group_id', "#{@store.id}-#{product.id}")
-          xml.tag!('c:completion_time', variant.public_metadata['days_completion_time']) unless variant.public_metadata['days_completion_time'].blank?
+          variant_completion_time = completion_time(variant)
+          xml.tag!('c:completion_time', variant_completion_time) if variant_completion_time.present?
 
           dimensions(variant, xml)
         end
@@ -74,7 +75,8 @@ module SpreeFeeds
           price_tags_xml(xml, product.price_in(currency), product, currency)
           xml.tag!('g:sku', product.sku)
           xml.tag!('c:model_sku', model_sku(product.sku))
-          xml.tag!('c:completion_time', product.master.public_metadata['days_completion_time']) unless product.master.public_metadata['days_completion_time'].blank?
+          master_completion_time = completion_time(product.master)
+          xml.tag!('c:completion_time', master_completion_time) if master_completion_time.present?
 
           dimensions(product, xml)
         end

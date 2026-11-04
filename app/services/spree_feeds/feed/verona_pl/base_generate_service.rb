@@ -15,6 +15,24 @@ module SpreeFeeds
           'ore_color' => 'g:material_color'
         }.freeze
 
+        # Product data that used to live in +public_metadata+ and is a metafield
+        # since Verona moved off that column (deprecated in Spree 5.6). Reads
+        # still fall back to the legacy column, so this works whether or not the
+        # host application has run its backfill yet.
+        #
+        # Keys are duplicated here rather than taken from the application --
+        # this gem also serves YesJewellery, which stays on public_metadata.
+        PIM_NAMESPACE = 'pim'
+        IMAGES_KEY = 'images'
+        VARIANT_NAMESPACE = 'variant'
+        COMPLETION_TIME_KEY = 'days_completion_time'
+
+        # Which metafields to batch-load per product batch, by resource type.
+        FEED_METAFIELDS = {
+          'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY]],
+          'Spree::Variant' => [[PIM_NAMESPACE, IMAGES_KEY], [VARIANT_NAMESPACE, COMPLETION_TIME_KEY]]
+        }.freeze
+
         def initialize(store, locale)
           @store = store
           @locale = locale
@@ -34,6 +52,8 @@ module SpreeFeeds
               xml.language(@locale.downcase)
               @store.products.active.in_batches(of: 1000).each do |product_batch|
                 @metafields_with_keys = fetch_metafield_properties(product_batch)
+                @feed_metafields = fetch_feed_metafields(product_batch)
+                @image_overrides = {}
                 product_batch.each do |product|
                   xml << build_xml(product)
                   progress_bar.increment
@@ -178,23 +198,26 @@ module SpreeFeeds
           all_variants.find { |x| x.sku == variant.sku && x.in_stock? } || variant
         end
 
+        # Borrows an image from a sibling variant for the length of this run.
+        # Kept in +@image_overrides+ instead of mutated onto the record, so a
+        # feed run never writes to the variant it is only reading.
         def ensure_image_attached(variant, fallback_pool)
           return if image_present?(variant)
 
           fallback_image = find_any_image(fallback_pool)
           return unless fallback_image
 
-          variant.public_metadata['images'] ||= []
-          variant.public_metadata['images'] << fallback_image
+          @image_overrides ||= {}
+          @image_overrides[resource_key(variant)] = [fallback_image]
         end
 
         def image_present?(variant)
-          variant.public_metadata&.dig('images', 0, 'url')
+          images_for(variant).dig(0, 'url').present?
         end
 
         def find_any_image(variants)
           variants.each do |v|
-            image = v.public_metadata&.dig('images', 0)
+            image = images_for(v).first
             return image if image&.dig('url')
           end
           nil
@@ -203,7 +226,7 @@ module SpreeFeeds
         def fetch_metafield_properties(products)
           product_ids = products.map(&:id)
           rows = ::Spree::Metafield
-                   .where(resource_id: product_ids)
+                   .where(resource_type: 'Spree::Product', resource_id: product_ids)
                    .joins(:metafield_definition)
                    .pluck(
                      'spree_metafields.resource_id',
@@ -246,13 +269,109 @@ module SpreeFeeds
         # obj [Spree::Product, Spree::Variant]
         # index [Integer]
         def image_url(obj, index)
-          obj.public_metadata&.fetch('images', nil)&.fetch(index, nil)&.fetch('url', nil)
+          images_for(obj)[index]&.dig('url')
+        end
+
+        # The PIM gtin lands on the +barcode+ column (ProductsWorker), so this
+        # never had anything to read from public_metadata.
+        #
+        # @param
+        # obj [Spree::Product, Spree::Variant]
+        def gtin(obj)
+          obj.barcode
         end
 
         # @param
         # obj [Spree::Product, Spree::Variant]
-        def gtin(obj)
-          obj.public_metadata.fetch('gtin', nil)
+        # @return [Array<Hash>] image entries in their original order, so the
+        #   nth entry keeps feeding the nth +g:image_link+
+        def images_for(obj)
+          key = resource_key(obj)
+          return @image_overrides[key] if @image_overrides&.key?(key)
+
+          parse_images(feed_metafield(obj, PIM_NAMESPACE, IMAGES_KEY)) || legacy_images(obj)
+        end
+
+        def completion_time(obj)
+          feed_metafield(obj, VARIANT_NAMESPACE, COMPLETION_TIME_KEY).presence ||
+            legacy_public_metadata(obj)[COMPLETION_TIME_KEY]
+        end
+
+        # Reads the value batch-loaded for the current product batch. A loaded
+        # batch is trusted even when it holds nothing for this record, so a feed
+        # run costs no query per product or variant.
+        def feed_metafield(obj, namespace, key)
+          if @feed_metafields
+            return @feed_metafields.dig(resource_key(obj), "#{namespace}.#{key}")
+          end
+
+          ::Spree::Metafield
+            .joins(:metafield_definition)
+            .where(resource_type: resource_key(obj).first, resource_id: obj.id)
+            .find_by(spree_metafield_definitions: { namespace: namespace, key: key })
+            &.value
+        end
+
+        def fetch_feed_metafields(products)
+          product_ids = products.map(&:id)
+          variant_ids = ::Spree::Variant.where(product_id: product_ids).pluck(:id)
+
+          FEED_METAFIELDS.each_with_object({}) do |(resource_type, pairs), map|
+            ids = resource_type == 'Spree::Product' ? product_ids : variant_ids
+            next if ids.empty?
+
+            metafield_rows(resource_type, ids, pairs).each do |resource_id, namespace, key, value|
+              (map[[resource_type, resource_id]] ||= {})["#{namespace}.#{key}"] = value
+            end
+          end
+        end
+
+        def metafield_rows(resource_type, ids, pairs)
+          ::Spree::Metafield
+            .joins(:metafield_definition)
+            .where(resource_type: resource_type, resource_id: ids)
+            .where(
+              spree_metafield_definitions: {
+                namespace: pairs.map(&:first).uniq, key: pairs.map(&:last).uniq
+              }
+            )
+            .pluck(
+              'spree_metafields.resource_id',
+              'spree_metafield_definitions.namespace',
+              'spree_metafield_definitions.key',
+              'spree_metafields.value'
+            )
+        end
+
+        # @return [Array<Hash>, nil] nil when there is no metafield to read, so
+        #   the caller can fall back to the legacy column
+        def parse_images(raw)
+          return if raw.blank?
+
+          parsed = raw.is_a?(String) ? JSON.parse(raw) : raw
+          Array.wrap(parsed).select { |image| image.is_a?(Hash) }
+        rescue JSON::ParserError
+          nil
+        end
+
+        # Legacy source: +public_metadata+, deprecated in Spree 5.6. Drop both
+        # helpers once every host application has run its backfill.
+        def legacy_images(obj)
+          Array.wrap(legacy_public_metadata(obj)['images']).select { |image| image.is_a?(Hash) }
+        end
+
+        def legacy_public_metadata(obj)
+          return {} unless obj.respond_to?(:public_metadata)
+
+          metadata = obj.public_metadata
+          metadata.is_a?(Hash) ? metadata : {}
+        end
+
+        def resource_key(obj)
+          klass = obj.class
+          klass = klass.base_class if klass.respond_to?(:base_class)
+
+          [klass.name, obj.id]
         end
       end
     end
