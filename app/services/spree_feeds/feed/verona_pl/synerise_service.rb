@@ -5,13 +5,37 @@ module SpreeFeeds
         private
 
         VALID_METAFIELD_DEFINITIONS_KEYS = %w[
-        simple_type ores ore_color finish finish_color stones
-        color for_whom themes style occasion collection quality fineness tangle_type earring_clasp rozmiar
-      ].freeze
+          simple_type ores ore_color finish finish_color stones
+          color for_whom themes style occasion collection quality milessimal_fineness tangle_type earring_clasp rozmiar
+          possible_engraver metal days_completion_time subcategory material_color fineness main_color stones_color
+          stones_type completion_days length lenght
+        ].freeze
+
+        TAG_ATTRIBUTE_MAPPING = {
+          'simple_type' => 'c:simple_type',
+          'subcategory' => 'c:subcategory',
+          'material_color' => 'c:material_color',
+          'milessimal_fineness' => 'c:fineness',
+          'fineness' => 'c:fineness',
+          'main_color' => 'c:main_color',
+          'style' => 'c:style',
+          'stones' => 'c:stones',
+          'stones_color' => 'c:stones_color',
+          'stones_type' => 'c:stones_type',
+          'occasion' => 'c:occasion',
+          'quality' => 'c:quality',
+          'tangle_type' => 'c:tangle_type',
+          'collection' => 'c:collection',
+          'for_whom' => 'c:for_whom',
+          'days_completion_time' => 'c:completion_days',
+          'completion_days' => 'c:completion_days',
+          'length' => 'c:length',
+          'lenght' => 'c:length'
+        }.freeze
 
         MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS = %w[
-        ores stones for_whom themes style occasion
-      ].freeze
+          ores stones for_whom themes style occasion
+        ].freeze
 
         def product_body(product, currency, xml_builder)
           I18n.with_locale(@locale) do
@@ -21,6 +45,7 @@ module SpreeFeeds
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
                 metafields_xml(xml, product)
+                public_metadata_xml(xml, product)
                 additional_categories(xml, product)
               end
             end
@@ -35,23 +60,25 @@ module SpreeFeeds
               variant_xml(xml, variant, product, currency)
               variant_options_xml(xml, variant)
               metafields_xml(xml, product)
+              public_metadata_xml(xml, product)
               additional_categories(xml, product)
             end
           end
         end
 
         def variant_xml(xml, variant, product, currency) # rubocop:disable Metrics/AbcSize
-          slug = I18n.with_locale(I18n.locale) { variant.slug }
+          slug = I18n.with_locale(I18n.locale) { product.slug }
 
           xml.tag!('g:id', variant.sku)
           xml.tag!('g:brand', I18n.t('brand_name'))
           xml.tag!('g:gender', 'unisex')
-          xml.tag!('title', product.name)
-          xml.tag!('link', "#{ENV['FRONT_URL']}/#{@locale}/p/#{slug}")
-          xml.tag!('description', product.description)
+          xml.tag!('g:title', wrap_cdata(product.name))
+          xml.tag!('g:link', wrap_cdata("#{@store.storefront_url}/#{@locale}/products/#{slug}"))
+          xml.tag!('g:description', wrap_cdata(product.description))
           xml.tag!('g:image_link', image_url(variant, 0))
           xml.tag!('g:hover_image_link', image_url(variant, 1))
           xml.tag!('g:availability', variant.in_stock? ? 'in_stock' : 'out_of_stock')
+          xml.tag!('g:quantity', feed_quantity(variant))
           price_tags_xml(xml, variant.price_in(currency), product, currency)
           xml.tag!('g:sku', variant.sku)
           xml.tag!('c:model_sku', model_sku(variant.sku))
@@ -63,15 +90,18 @@ module SpreeFeeds
         end
 
         def product_xml(product, xml, currency)
+          slug = I18n.with_locale(I18n.locale) { product.slug }
+
           xml.tag!('g:id', product.sku)
           xml.tag!('g:brand', I18n.t('brand_name'))
           xml.tag!('g:gender', 'unisex')
-          xml.tag!('title', product.name)
-          xml.tag!('link', "#{ENV['FRONT_URL']}/#{@locale}/p/#{product.slug}")
-          xml.tag!('description', product.description)
+          xml.tag!('g:title', wrap_cdata(product.name))
+          xml.tag!('g:link', wrap_cdata("#{@store.storefront_url}/#{@locale}/products/#{slug}"))
+          xml.tag!('g:description', wrap_cdata(product.description))
           xml.tag!('g:image_link', image_url(product, 0))
           xml.tag!('g:hover_image_link', image_url(product, 1))
           xml.tag!('g:availability', product.in_stock? ? 'in_stock' : 'out_of_stock')
+          xml.tag!('g:quantity', feed_quantity(product))
           price_tags_xml(xml, product.price_in(currency), product, currency)
           xml.tag!('g:sku', product.sku)
           xml.tag!('c:model_sku', model_sku(product.sku))
@@ -84,13 +114,14 @@ module SpreeFeeds
         def variant_options_xml(xml, variant)
           variant_options(variant).each_with_index do |ops, _index|
             next if ops.name.blank?
+
             option_name = ops.option_type.name.downcase.parameterize(separator: '_')
             tag_name = "g:#{option_name}"
             if ops.option_type.name == 'color'
               xml.tag!(tag_name, ops.name)
               xml.tag!("c:custom_label_#{option_name}", ops.name)
             elsif ops.option_type.name.downcase == 'size'
-              xml.tag!(tag_name, ops.presentation)
+              xml.tag!(tag_name, ops.name)
             else
               xml.tag!(tag_name, ops.name)
               xml.tag!("c:custom_label_#{option_name}", ops.name)
@@ -117,7 +148,27 @@ module SpreeFeeds
         end
 
         def default_mapping
-          XML_KEY_MAP
+          XML_KEY_MAP.merge(TAG_ATTRIBUTE_MAPPING)
+        end
+
+        def price_tags_xml(xml, price_obj, product, currency)
+          unless obj_on_sale(product, price_obj)
+            xml.tag!('g:price', "#{price_obj.amount} #{currency}")
+            return
+          end
+
+          xml.tag!('g:price', "#{price_obj.compare_at_price} #{currency}")
+          xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
+
+          omnibus_price = price_obj.variant&.public_metadata&.fetch('omnibus_directive_price', nil)
+          xml.tag!('g:omnibus_price', "#{omnibus_price} #{currency}") if omnibus_price.present?
+        end
+
+        def feed_quantity(item)
+          quantity = item.total_on_hand
+          quantity = item.stock_items.sum(&:count_on_hand) unless quantity.finite?
+
+          [quantity.to_i, 0].max
         end
       end
     end

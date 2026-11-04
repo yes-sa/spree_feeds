@@ -18,6 +18,6 @@ desc 'Generates a dummy app for testing'
 task :test_app do
   ENV['LIB_NAME'] = 'spree_feeds'
   Rake::Task['extension:test_app'].execute(
-    install_admin: true
+    install_admin: false
   )
 end
