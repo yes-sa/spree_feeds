@@ -144,11 +144,10 @@ module SpreeFeeds
         def price_tags_xml(xml, price_obj, product, currency)
           if obj_on_sale(product, price_obj)
             regular_price = "#{price_obj.compare_at_price} #{currency}"
-            omnibus_price = price_obj.variant&.public_metadata&.fetch("omnibus_directive_price", nil)
             xml.tag!('g:price', regular_price)
             xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
             # TODO: EK-433 https://yesbizuteria.atlassian.net/browse/EK-433
-            xml.tag!('g:omnibus_price', "#{omnibus_price} #{currency}")
+            xml.tag!('g:omnibus_price', "#{price_obj.omnibus_price} #{currency}")
           else
             xml.tag!('g:price', "#{price_obj.amount} #{currency}")
           end
@@ -176,57 +175,39 @@ module SpreeFeeds
           obj.price_in(currency).amount&.positive?
         end
 
+        # Properties reach a product from two sources (metafields and tags) and
+        # the same value often sits in both -- as one entry of a multi-value
+        # metafield ("Basic, Classic") and as a tag of its own ("themes/basic").
+        # +fetch_metafield_properties+ can only drop whole duplicate entries, so
+        # the split values are deduplicated here, where they become tags.
         def metafields_xml(xml, product)
+          emitted = Set.new
+
           @metafields_with_keys[product.id]&.each do |prod_prop|
             key   = prod_prop[:key]
             value = prod_prop[:value]
+            # Checked before the split: INVALID_PROPERTY_PREFIXES matches the
+            # start of the whole value, e.g. a serialized '{:stone=>"...' hash
+            # whose fragments would each pass the check on their own.
             next if invalid_property?(value, key)
 
             xml_key = default_mapping.fetch(key, "c:#{key}")
 
-            if multi_value_properties.include?(key) && value.include?(',')
-              value.split(',').map(&:strip).each do |individual_value|
-                xml.tag!(xml_key, individual_value.capitalize)
-              end
-            else
-              xml.tag!(xml_key, value.capitalize)
+            property_values(key, value).each do |individual_value|
+              tag_value = individual_value.capitalize
+              next unless emitted.add?([xml_key, normalized_property_part(tag_value)])
+
+              xml.tag!(xml_key, tag_value)
             end
           end
         end
 
-        def public_metadata_xml(xml, product)
-          product.public_metadata&.each do |key, value|
-            next if invalid_property?(value, key)
+        # @return [Array<String>] the values this property puts in the feed: one
+        #   per entry for a multi-value property, otherwise the value itself
+        def property_values(key, value)
+          return [value] unless multi_value_properties.include?(key) && value.include?(',')
 
-            xml_key = default_mapping.fetch(key, "c:#{key}")
-
-            if multi_value_properties.include?(key) && value.include?(',')
-              value.split(',').map(&:strip).each do |individual_value|
-                next if individual_value.blank?
-
-                xml.tag!(xml_key, individual_value.capitalize)
-              end
-            elsif multi_value_properties.include?(key)
-              value.each do |individual_value|
-                if individual_value.is_a?(Hash)
-                  individual_value.each do |k, v|
-                    next if v.blank?
-                    xml_key = default_mapping.fetch(k, "c:#{k}")
-
-                    xml.tag!(xml_key, v.capitalize)
-                  end
-                else
-                  next if individual_value.blank?
-
-                  xml.tag!(xml_key, individual_value.capitalize)
-                end
-              end
-            else
-              next if value.is_a?(Array) || value.blank?
-
-              xml.tag!(xml_key, value.capitalize)
-            end
-          end
+          value.split(',').map(&:strip).reject(&:blank?)
         end
 
         def variants_to_feed(all_variants)
@@ -271,20 +252,45 @@ module SpreeFeeds
           nil
         end
 
+        # Product properties for the current batch, keyed by product id.
+        #
+        # Two sources fill one list: metafields (where PIM now writes) and
+        # ActsAsTaggableOn tags ("key/value" in the tag name). They are
+        # concatenated -- metafields first, so a run is reproducible -- rather
+        # than one replacing the other, which is what +Hash#merge!+ on a
+        # product-keyed hash used to do: a single tag dropped every property a
+        # product had as a metafield.
+        #
+        # One key can exist in several namespaces on the same product, because
+        # PIM writes a value to every definition matching the key (pim.themes
+        # and pdp_details.themes both get it). That is deliberately treated as
+        # several values of one property rather than filtered down to a single
+        # namespace: +VALID_METAFIELD_DEFINITIONS_KEYS+ whitelists bare keys,
+        # most of the whitelisted ones exist outside the +pim+ namespace, and
+        # the keys in +MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS+ already map to
+        # several tags. Equal values collapse in the deduplication below.
+        #
+        # @return [Hash{Integer => Array<Hash>}] { product_id => [{ key:, value: }, ...] }
         def fetch_metafield_properties(products)
           product_ids = products.map(&:id)
-          metafields = metafield_attributes(product_ids)
-          tags = tag_attributes(product_ids)
+          from_metafields = metafield_properties(product_ids)
+          from_tags = tag_properties(product_ids)
 
-          metafields.merge(tags) do |_product_id, metafield_values, tag_values|
-            metafield_values + tag_values
+          product_ids.each_with_object({}) do |product_id, result|
+            properties = from_metafields.fetch(product_id, []) + from_tags.fetch(product_id, [])
+            next if properties.empty?
+
+            result[product_id] = properties.uniq { |property| property_fingerprint(property) }
           end
         end
 
-        def metafield_attributes(product_ids)
+        # Only whitelisted keys are read: +invalid_property?+ drops every other
+        # key anyway, and a batch covers 1000 products.
+        def metafield_properties(product_ids)
           ::Spree::Metafield
-            .where(resource_id: product_ids)
+            .where(resource_type: 'Spree::Product', resource_id: product_ids)
             .joins(:metafield_definition)
+            .where(spree_metafield_definitions: { key: valid_property_names })
             .pluck(
               'spree_metafields.resource_id',
               'spree_metafield_definitions.key',
@@ -296,21 +302,33 @@ module SpreeFeeds
             end
         end
 
-        def tag_attributes(product_ids)
-          tag_rows = ActsAsTaggableOn::Tagging
-                     .where(taggable_id: product_ids)
-                     .joins(:tag)
-                     .pluck('spree_taggings.taggable_id', 'spree_tags.name')
+        # Tag names carry the property as "key/value", e.g. "themes/basic".
+        # +invalid_property?+ stays the gate for the key, as for any other
+        # property value.
+        def tag_properties(product_ids)
+          ActsAsTaggableOn::Tagging
+            .where(taggable_type: 'Spree::Product', taggable_id: product_ids)
+            .joins(:tag)
+            .pluck('spree_taggings.taggable_id', 'spree_tags.name')
+            .group_by(&:first)
+            .transform_values do |entries|
+              entries.filter_map do |(_, tag_name)|
+                key, value = tag_name.split('/')
+                next if key.blank? || value.blank?
 
-          tag_rows.group_by(&:first).transform_values do |entries|
-            entries.filter_map do |(_, tag_name)|
-              key, separator, value = tag_name.partition('/')
-              next if separator.blank? || key.blank? || value.blank?
-
-              value = ActiveModel::Type::Boolean.new.cast(value) ? 1 : 0 if %w[true false].include?(value.downcase)
-              { key: key, value: value.to_s }
+                { key: key, value: value.to_s }
+              end
             end
-          end
+        end
+
+        # The two sources spell the same value differently and +metafields_xml+
+        # capitalizes it on the way out, so "Basic" and " basic" are one value.
+        def property_fingerprint(property)
+          [normalized_property_part(property[:key]), normalized_property_part(property[:value])]
+        end
+
+        def normalized_property_part(value)
+          value.to_s.downcase.gsub(/\s+/, ' ').strip
         end
 
         def invalid_value?(value)
@@ -403,15 +421,19 @@ module SpreeFeeds
           end
         end
 
+        # +pairs+ is a list of [namespace, key]. Filtering the two columns
+        # separately would match their cartesian product instead, e.g. the
+        # nonexistent 'pim.days_completion_time' for a variant.
         def metafield_rows(resource_type, ids, pairs)
-          ::Spree::Metafield
-            .joins(:metafield_definition)
-            .where(resource_type: resource_type, resource_id: ids)
-            .where(
-              spree_metafield_definitions: {
-                namespace: pairs.map(&:first).uniq, key: pairs.map(&:last).uniq
-              }
-            )
+          return [] if pairs.empty?
+
+          base = ::Spree::Metafield
+                 .joins(:metafield_definition)
+                 .where(resource_type: resource_type, resource_id: ids)
+
+          pairs
+            .map { |namespace, key| base.where(spree_metafield_definitions: { namespace: namespace, key: key }) }
+            .reduce(:or)
             .pluck(
               'spree_metafields.resource_id',
               'spree_metafield_definitions.namespace',

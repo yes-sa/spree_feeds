@@ -103,6 +103,128 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
     end
   end
 
+  # Product properties come from two sources at once: metafields (where PIM
+  # writes now) and ActsAsTaggableOn tags. SyneriseService is used here because
+  # the whitelist of property keys lives in the subclass.
+  describe 'product properties' do
+    subject(:service) { SpreeFeeds::Feed::VeronaPl::SyneriseService.new(store, 'pl') }
+
+    def set_property(resource, namespace, key, value)
+      create_metafield(resource, namespace, key, 'Spree::Metafields::ShortText', value)
+    end
+
+    def add_tag(resource, name)
+      resource.tag_list.add(name)
+      resource.save!
+    end
+
+    def properties_xml(product)
+      service.instance_variable_set(
+        :@metafields_with_keys, service.send(:fetch_metafield_properties, [product])
+      )
+      xml = Builder::XmlMarkup.new
+      service.send(:metafields_xml, xml, product)
+      xml.target!
+    end
+
+    def tag_count(xml, tag)
+      xml.scan(tag).size
+    end
+
+    it 'keeps both sources when they carry different keys' do
+      set_property(product, 'pim', 'themes', 'Basic')
+      add_tag(product, 'color/zloty')
+
+      xml = properties_xml(product.reload)
+
+      expect(xml).to include('<c:themes>Basic</c:themes>')
+      expect(xml).to include('<c:color>Zloty</c:color>')
+    end
+
+    it 'emits a value held by both a metafield and a tag once' do
+      set_property(product, 'pim', 'themes', 'Basic')
+      add_tag(product, 'themes/basic')
+
+      expect(tag_count(properties_xml(product.reload), '<c:themes>Basic</c:themes>')).to eq(1)
+    end
+
+    # The metafield holds the whole list, the tags hold its entries one by one.
+    it 'emits each entry of a multi-value property once' do
+      set_property(product, 'pim', 'themes', 'Basic, Classic')
+      add_tag(product, 'themes/basic')
+
+      xml = properties_xml(product.reload)
+
+      expect(tag_count(xml, '<c:themes>Basic</c:themes>')).to eq(1)
+      expect(xml).to include('<c:themes>Classic</c:themes>')
+    end
+
+    it 'keeps every property of a product that also has unrelated tags' do
+      set_property(product, 'pim', 'themes', 'Basic')
+      set_property(product, 'pim', 'collection', 'Spring')
+      add_tag(product, 'simple_type/pierscionek')
+
+      xml = properties_xml(product.reload)
+
+      expect(xml).to include('<c:themes>Basic</c:themes>')
+      expect(xml).to include('<c:collection>Spring</c:collection>')
+      # simple_type is remapped by XML_KEY_MAP
+      expect(xml).to include('<g:product_type>Pierscionek</g:product_type>')
+    end
+
+    # PIM writes one value to every definition that matches the key, so the same
+    # key exists in several namespaces. That is treated as one property.
+    it 'collapses a key that holds the same value in two namespaces' do
+      set_property(product, 'pim', 'themes', 'Basic')
+      set_property(product, 'pdp_details', 'themes', 'basic')
+
+      expect(tag_count(properties_xml(product.reload), '<c:themes>Basic</c:themes>')).to eq(1)
+    end
+
+    it 'keeps both values when the namespaces disagree' do
+      set_property(product, 'pim', 'themes', 'Basic')
+      set_property(product, 'pdp_details', 'themes', 'Classic')
+
+      xml = properties_xml(product.reload)
+
+      expect(xml).to include('<c:themes>Basic</c:themes>')
+      expect(xml).to include('<c:themes>Classic</c:themes>')
+    end
+
+    it 'puts metafields before tags, so a run is reproducible' do
+      set_property(product, 'pim', 'themes', 'Basic')
+      add_tag(product, 'color/zloty')
+
+      properties = service.send(:fetch_metafield_properties, [product.reload])
+
+      expect(properties[product.id]).to eq(
+        [{ key: 'themes', value: 'Basic' }, { key: 'color', value: 'zloty' }]
+      )
+    end
+
+    # Ids are per table, so an order id can equal a product id.
+    it 'ignores tags of another taggable type with the same id' do
+      order = create(:order, store: store)
+      order.tag_list.add('color/zloty')
+      order.save!
+
+      expect(service.send(:tag_properties, [order.id])).to eq({})
+    end
+
+    it 'drops a value whose whole string is invalid, comma or not' do
+      set_property(product, 'pim', 'stones', '{:stone=>"x", :color=>"y"}')
+
+      expect(properties_xml(product.reload)).to eq('')
+    end
+
+    it 'leaves out a key the feed does not whitelist' do
+      set_property(product, 'pim', 'not_a_feed_key', 'Value')
+      add_tag(product, 'not_a_tag_key/value')
+
+      expect(properties_xml(product.reload)).to eq('')
+    end
+  end
+
   describe '#ensure_image_attached' do
     let(:with_image) { create(:variant, product: product) }
     let(:without_image) { create(:variant, product: product) }
@@ -152,6 +274,16 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
       ActiveSupport::Notifications.unsubscribe(subscription)
 
       expect(queries).to eq(0)
+    end
+
+    # The filter is a list of [namespace, key] pairs, not two independent column
+    # filters: 'pim.days_completion_time' is not a pair the feed reads.
+    it 'loads only the namespace and key pairs the feed asks for' do
+      create_metafield(variant, 'pim', 'days_completion_time', 'Spree::Metafields::ShortText', '9')
+
+      loaded = service.send(:fetch_feed_metafields, [product])
+
+      expect(loaded[['Spree::Variant', variant.id]].keys).to contain_exactly('variant.days_completion_time')
     end
 
     it 'does not fall back to a query for a product that has no images' do
