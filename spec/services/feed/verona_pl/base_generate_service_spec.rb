@@ -123,12 +123,20 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
         :@metafields_with_keys, service.send(:fetch_metafield_properties, [product])
       )
       xml = Builder::XmlMarkup.new
-      service.send(:metafields_xml, xml, product)
+      service.send(:product_properties_xml, xml, product)
       xml.target!
     end
 
     def tag_count(xml, tag)
       xml.scan(tag).size
+    end
+
+    # Which XML tag a property lands in is remapped per key, and that mapping
+    # has its own spec, so it is read from the service rather than hardcoded.
+    def tag_for(key, value)
+      xml_key = service.send(:default_mapping).fetch(key, "c:#{key}")
+
+      "<#{xml_key}>#{value}</#{xml_key}>"
     end
 
     it 'keeps both sources when they carry different keys' do
@@ -137,15 +145,15 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
 
       xml = properties_xml(product.reload)
 
-      expect(xml).to include('<c:themes>Basic</c:themes>')
-      expect(xml).to include('<c:color>Zloty</c:color>')
+      expect(xml).to include(tag_for('themes', 'Basic'))
+      expect(xml).to include(tag_for('color', 'Zloty'))
     end
 
     it 'emits a value held by both a metafield and a tag once' do
       set_property(product, 'pim', 'themes', 'Basic')
       add_tag(product, 'themes/basic')
 
-      expect(tag_count(properties_xml(product.reload), '<c:themes>Basic</c:themes>')).to eq(1)
+      expect(tag_count(properties_xml(product.reload), tag_for('themes', 'Basic'))).to eq(1)
     end
 
     # The metafield holds the whole list, the tags hold its entries one by one.
@@ -155,8 +163,8 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
 
       xml = properties_xml(product.reload)
 
-      expect(tag_count(xml, '<c:themes>Basic</c:themes>')).to eq(1)
-      expect(xml).to include('<c:themes>Classic</c:themes>')
+      expect(tag_count(xml, tag_for('themes', 'Basic'))).to eq(1)
+      expect(xml).to include(tag_for('themes', 'Classic'))
     end
 
     it 'keeps every property of a product that also has unrelated tags' do
@@ -166,10 +174,9 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
 
       xml = properties_xml(product.reload)
 
-      expect(xml).to include('<c:themes>Basic</c:themes>')
-      expect(xml).to include('<c:collection>Spring</c:collection>')
-      # simple_type is remapped by XML_KEY_MAP
-      expect(xml).to include('<g:product_type>Pierscionek</g:product_type>')
+      expect(xml).to include(tag_for('themes', 'Basic'))
+      expect(xml).to include(tag_for('collection', 'Spring'))
+      expect(xml).to include(tag_for('simple_type', 'Pierscionek'))
     end
 
     # PIM writes one value to every definition that matches the key, so the same
@@ -178,7 +185,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
       set_property(product, 'pim', 'themes', 'Basic')
       set_property(product, 'pdp_details', 'themes', 'basic')
 
-      expect(tag_count(properties_xml(product.reload), '<c:themes>Basic</c:themes>')).to eq(1)
+      expect(tag_count(properties_xml(product.reload), tag_for('themes', 'Basic'))).to eq(1)
     end
 
     it 'keeps both values when the namespaces disagree' do
@@ -187,8 +194,8 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
 
       xml = properties_xml(product.reload)
 
-      expect(xml).to include('<c:themes>Basic</c:themes>')
-      expect(xml).to include('<c:themes>Classic</c:themes>')
+      expect(xml).to include(tag_for('themes', 'Basic'))
+      expect(xml).to include(tag_for('themes', 'Classic'))
     end
 
     it 'puts metafields before tags, so a run is reproducible' do
@@ -208,7 +215,43 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
       order.tag_list.add('color/zloty')
       order.save!
 
-      expect(service.send(:tag_properties, [order.id])).to eq({})
+      expect(service.send(:tag_attributes, [order.id])).to eq({})
+    end
+
+    # The path the feed actually takes. It called a method that no longer
+    # existed and no spec reached it, so the break only showed up at runtime.
+    it 'reaches the emitter from product_body' do
+      # The spec store sells in USD, and the feed only builds a priced product.
+      product.master.prices.create!(currency: 'PLN', amount: 100)
+      set_property(product, 'pim', 'collection', 'Spring')
+      service.instance_variable_set(
+        :@metafields_with_keys, service.send(:fetch_metafield_properties, [product.reload])
+      )
+      xml = Builder::XmlMarkup.new
+
+      service.send(:product_body, product, 'PLN', xml)
+
+      expect(xml.target!).to include(tag_for('collection', 'Spring'))
+    end
+
+    # Still read for a host application that has not run its backfill.
+    it 'adds a property that only the legacy column holds' do
+      set_legacy_metadata(product, 'collection' => 'Spring')
+
+      expect(properties_xml(product)).to include(tag_for('collection', 'Spring'))
+    end
+
+    it 'does not repeat a value the legacy column shares with a metafield' do
+      set_property(product, 'pim', 'collection', 'Spring')
+      set_legacy_metadata(product, 'collection' => 'spring')
+
+      expect(tag_count(properties_xml(product.reload), tag_for('collection', 'Spring'))).to eq(1)
+    end
+
+    it 'keeps a tag value that contains slashes of its own' do
+      add_tag(product, 'earring_clasp/zatrzask/walizki')
+
+      expect(properties_xml(product.reload)).to include(tag_for('earring_clasp', 'Zatrzask/walizki'))
     end
 
     it 'drops a value whose whole string is invalid, comma or not' do

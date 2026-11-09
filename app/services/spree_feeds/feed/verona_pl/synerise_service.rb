@@ -44,8 +44,7 @@ module SpreeFeeds
             elsif eligible_price?(product, currency)
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
-                metafields_xml(xml, product)
-                public_metadata_xml(xml, product)
+                product_properties_xml(xml, product)
                 additional_categories(xml, product)
               end
             end
@@ -59,8 +58,7 @@ module SpreeFeeds
             xml_builder.item do |xml|
               variant_xml(xml, variant, product, currency)
               variant_options_xml(xml, variant)
-              metafields_xml(xml, product)
-              public_metadata_xml(xml, product)
+              product_properties_xml(xml, product)
               additional_categories(xml, product)
             end
           end

@@ -180,10 +180,15 @@ module SpreeFeeds
         # metafield ("Basic, Classic") and as a tag of its own ("themes/basic").
         # +fetch_metafield_properties+ can only drop whole duplicate entries, so
         # the split values are deduplicated here, where they become tags.
-        def metafields_xml(xml, product)
+        # Every source of product properties in one pass, so the same value
+        # cannot reach the feed twice. In order: the metafields and tags loaded
+        # for this batch by +fetch_metafield_properties+, then the legacy
+        # +public_metadata+ column for a host application that has not run its
+        # backfill yet. A value already emitted by an earlier source is skipped.
+        def product_properties_xml(xml, product)
           emitted = Set.new
 
-          @metafields_with_keys[product.id]&.each do |prod_prop|
+          product_properties(product).each do |prod_prop|
             key   = prod_prop[:key]
             value = prod_prop[:value]
             # Checked before the split: INVALID_PROPERTY_PREFIXES matches the
@@ -199,6 +204,35 @@ module SpreeFeeds
 
               xml.tag!(xml_key, tag_value)
             end
+          end
+        end
+
+        def product_properties(product)
+          batch = @metafields_with_keys && @metafields_with_keys[product.id]
+
+          Array(batch) + legacy_properties(product)
+        end
+
+        # The legacy +public_metadata+ column, flattened into the same
+        # { key:, value: } shape as the metafield and tag sources. Values are
+        # stringified here, so +invalid_value?+ never sees an Array.
+        # Drop this once every host application has run its backfill.
+        def legacy_properties(product)
+          legacy_public_metadata(product).flat_map do |key, value|
+            next [{ key: key, value: value.to_s }] unless value.is_a?(Array)
+            next [] unless multi_value_properties.include?(key)
+
+            legacy_multi_value_properties(key, value)
+          end
+        end
+
+        # An entry of a multi-value property may be a hash carrying its own
+        # keys (a stone and its attributes); those win over the outer key.
+        def legacy_multi_value_properties(key, values)
+          values.flat_map do |entry|
+            next entry.map { |k, v| { key: k, value: v.to_s } } if entry.is_a?(Hash)
+
+            [{ key: key, value: entry.to_s }]
           end
         end
 
@@ -273,11 +307,11 @@ module SpreeFeeds
         # @return [Hash{Integer => Array<Hash>}] { product_id => [{ key:, value: }, ...] }
         def fetch_metafield_properties(products)
           product_ids = products.map(&:id)
-          from_metafields = metafield_properties(product_ids)
-          from_tags = tag_properties(product_ids)
+          metafields = metafield_attributes(product_ids)
+          tags = tag_attributes(product_ids)
 
           product_ids.each_with_object({}) do |product_id, result|
-            properties = from_metafields.fetch(product_id, []) + from_tags.fetch(product_id, [])
+            properties = metafields.fetch(product_id, []) + tags.fetch(product_id, [])
             next if properties.empty?
 
             result[product_id] = properties.uniq { |property| property_fingerprint(property) }
@@ -286,7 +320,7 @@ module SpreeFeeds
 
         # Only whitelisted keys are read: +invalid_property?+ drops every other
         # key anyway, and a batch covers 1000 products.
-        def metafield_properties(product_ids)
+        def metafield_attributes(product_ids)
           ::Spree::Metafield
             .where(resource_type: 'Spree::Product', resource_id: product_ids)
             .joins(:metafield_definition)
@@ -305,7 +339,7 @@ module SpreeFeeds
         # Tag names carry the property as "key/value", e.g. "themes/basic".
         # +invalid_property?+ stays the gate for the key, as for any other
         # property value.
-        def tag_properties(product_ids)
+        def tag_attributes(product_ids)
           ActsAsTaggableOn::Tagging
             .where(taggable_type: 'Spree::Product', taggable_id: product_ids)
             .joins(:tag)
@@ -313,15 +347,19 @@ module SpreeFeeds
             .group_by(&:first)
             .transform_values do |entries|
               entries.filter_map do |(_, tag_name)|
-                key, value = tag_name.split('/')
-                next if key.blank? || value.blank?
+                # +partition+, not +split+: only the first slash separates the
+                # key, so "earring_clasp/zatrzask/walizki" is the single value
+                # "zatrzask/walizki".
+                key, separator, value = tag_name.partition('/')
+                next if separator.blank? || key.blank? || value.blank?
 
+                value = ActiveModel::Type::Boolean.new.cast(value) ? 1 : 0 if %w[true false].include?(value.downcase)
                 { key: key, value: value.to_s }
               end
             end
         end
 
-        # The two sources spell the same value differently and +metafields_xml+
+        # The sources spell the same value differently and the emitter
         # capitalizes it on the way out, so "Basic" and " basic" are one value.
         def property_fingerprint(property)
           [normalized_property_part(property[:key]), normalized_property_part(property[:value])]

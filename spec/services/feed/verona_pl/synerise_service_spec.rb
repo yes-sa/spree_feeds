@@ -46,10 +46,12 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
   describe 'core Synerise fields' do
     let(:store) { instance_double(Spree::Store, id: 1, storefront_url: 'https://verona.pl') }
+    let(:master) { instance_double(Spree::Variant, id: 3, public_metadata: {}) }
     let(:product) do
       instance_double(
         Spree::Product,
         id: 2,
+        master: master,
         sku: 'AB12345',
         name: 'Produkt',
         description: 'Opis',
@@ -68,6 +70,8 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     before do
       service.instance_variable_set(:@store, store)
       service.instance_variable_set(:@locale, 'pl')
+      # An empty batch: loaded, holding nothing, so no read falls back to a query.
+      service.instance_variable_set(:@feed_metafields, {})
     end
 
     it 'uses the g namespace for title, link and description' do
@@ -101,6 +105,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     it 'includes the individual variant stock quantity' do
       variant = instance_double(
         Spree::Variant,
+        id: 4,
         sku: 'AB12345-14',
         in_stock?: true,
         total_on_hand: 23,
