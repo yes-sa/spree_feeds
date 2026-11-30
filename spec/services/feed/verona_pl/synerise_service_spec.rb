@@ -402,6 +402,31 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     end
   end
 
+  describe 'channel description' do
+    it 'shows the feed code version for pl' do
+      allow(service).to receive(:gem_revision).and_return('abc1234')
+
+      expect(service.send(:translate_description, 'pl')).to eq("spree_feeds #{SpreeFeeds::VERSION} abc1234")
+    end
+
+    it 'keeps the existing descriptions for other locales' do
+      expect(service.send(:translate_description, 'en')).to start_with('Find out about new products first!')
+    end
+
+    it 'reads the revision from a bundler git checkout directory' do
+      spec = instance_double(Gem::Specification, full_gem_path: '/gems/bundler/gems/spree_feeds-fd742a6b1c2d')
+      allow(Gem).to receive(:loaded_specs).and_return({ 'spree_feeds' => spec })
+
+      expect(service.send(:gem_revision)).to eq('fd742a6')
+    end
+
+    it 'reads the revision from git for a local checkout' do
+      head = `git -C #{SpreeFeeds::Engine.root} rev-parse --short=7 HEAD`.strip
+
+      expect(service.send(:gem_revision)).to eq(head)
+    end
+  end
+
   describe 'price fields' do
     let(:product) { instance_double(Spree::Product) }
     let(:variant) { instance_double(Spree::Variant, public_metadata: public_metadata) }

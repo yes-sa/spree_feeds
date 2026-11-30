@@ -1,3 +1,4 @@
+require 'English'
 require 'countries'
 
 module SpreeFeeds
@@ -117,8 +118,31 @@ module SpreeFeeds
             en: 'Find out about new products first! Always be in the know when new products become available',
             sk: 'Najprv sa informujte o nových produktoch! Vždy buďte informovaní, keď budú k dispozícii nové produkty',
             cs: 'Nejprve se informujte o nových produktech! Buďte vždy informováni, když budou k dispozici nové produkty',
-            pl: 'bajojajo'
+            pl: feed_version
           }[locale.to_sym]
+        end
+
+        # Temporary channel description: shows which code generated the feed, e.g. "spree_feeds 0.0.1 fd742a6"
+        def feed_version
+          ['spree_feeds', SpreeFeeds::VERSION, gem_revision].compact.join(' ')
+        end
+
+        def gem_revision
+          spec = Gem.loaded_specs['spree_feeds']
+          return unless spec
+
+          # Installed from git by bundler: .../bundler/gems/spree_feeds-<sha>
+          revision = File.basename(spec.full_gem_path)[/-(\h{7,})\z/, 1]
+          revision ||= git_head(spec.full_gem_path)
+          revision&.first(7)
+        end
+
+        # Local path checkout (development)
+        def git_head(path)
+          output = IO.popen(['git', '-C', path, 'rev-parse', '--short=7', 'HEAD'], err: File::NULL, &:read)
+          output.strip.presence if $CHILD_STATUS&.success?
+        rescue SystemCallError
+          nil
         end
 
         def effective_currency
