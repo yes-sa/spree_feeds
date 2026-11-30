@@ -8,7 +8,7 @@ module SpreeFeeds
           simple_type ores ore_color finish finish_color stones
           color for_whom themes style occasion collection quality milessimal_fineness tangle_type earring_clasp rozmiar
           possible_engraver metal days_completion_time subcategory material_color fineness main_color stones_color
-          stones_type completion_days length lenght
+          stones_type completion_days length lenght additional_category
         ].freeze
 
         TAG_ATTRIBUTE_MAPPING = {
@@ -30,7 +30,8 @@ module SpreeFeeds
           'days_completion_time' => 'c:completion_days',
           'completion_days' => 'c:completion_days',
           'length' => 'c:length',
-          'lenght' => 'c:length'
+          'lenght' => 'c:length',
+          'additional_category' => 'g:additional_category'
         }.freeze
 
         MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS = %w[
@@ -44,8 +45,7 @@ module SpreeFeeds
             elsif eligible_price?(product, currency)
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
-                metafields_xml(xml, product)
-                public_metadata_xml(xml, product)
+                attributes_xml(xml, product)
                 additional_categories(xml, product)
               end
             end
@@ -59,8 +59,7 @@ module SpreeFeeds
             xml_builder.item do |xml|
               variant_xml(xml, variant, product, currency)
               variant_options_xml(xml, variant)
-              metafields_xml(xml, product)
-              public_metadata_xml(xml, product)
+              attributes_xml(xml, product)
               additional_categories(xml, product)
             end
           end
@@ -69,7 +68,7 @@ module SpreeFeeds
         def variant_xml(xml, variant, product, currency) # rubocop:disable Metrics/AbcSize
           slug = I18n.with_locale(I18n.locale) { product.slug }
 
-          xml.tag!('g:id', variant.sku)
+          xml.tag!('g:id', feed_item_id(variant))
           xml.tag!('g:brand', I18n.t('brand_name'))
           xml.tag!('g:gender', 'unisex')
           xml.tag!('g:title', wrap_cdata(product.name))
@@ -81,6 +80,7 @@ module SpreeFeeds
           xml.tag!('g:quantity', feed_quantity(variant))
           price_tags_xml(xml, variant.price_in(currency), product, currency)
           xml.tag!('g:sku', variant.sku)
+          xml.tag!('c:variant_id', variant.id)
           xml.tag!('c:model_sku', model_sku(variant.sku))
           xml.tag!('g:item_group_id', "#{@store.id}-#{product.id}")
 
@@ -102,6 +102,8 @@ module SpreeFeeds
           xml.tag!('g:quantity', feed_quantity(product))
           price_tags_xml(xml, product.price_in(currency), product, currency)
           xml.tag!('g:sku', product.sku)
+          # A product without variants is sold through its master variant
+          xml.tag!('c:variant_id', product.master.id)
           xml.tag!('c:model_sku', model_sku(product.sku))
 
           dimensions(product, xml)
