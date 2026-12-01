@@ -16,7 +16,11 @@ module SpreeFeeds
         # (metafield "False", tag "false", "0"/"1", JSON boolean).
         BOOLEAN_KEYS = %w[possible_engraver].freeze
         BOOLEAN_STRINGS = %w[true false].freeze
-        SIZE_OPTION_TYPE = 'size'.freeze
+
+        # Subtypes come per product type (subtype_rings/wielokamieniowy, subtype_earrings/...),
+        # Synerise gets them all as one attribute.
+        SUBTYPE_KEY = 'subtype'.freeze
+        SUBTYPE_KEY_PATTERN = /\Asubtype/
 
         # Keys inside hashes of multi-value attributes (stones) mapped to the attribute they belong to.
         NESTED_ATTRIBUTE_KEYS = { 'stone' => 'stones', 'color' => 'stones_color' }.freeze
@@ -67,12 +71,16 @@ module SpreeFeeds
 
         private
 
-        def additional_categories(xml, product)
-          product.taxons.pluck(:pretty_name).each do |pretty_name|
-            next if pretty_name.blank?
+        # Every taxon the product is in, with its parents: Biżuteria > Pierścionki > Zaręczynowe sends
+        # Biżuteria, Pierścionki and Zaręczynowe. Roots only name the taxonomy (e.g. Kategorie) and are skipped.
+        def additional_category_pairs(product)
+          product.taxons.flat_map { |taxon| taxon_names(taxon) }.uniq.map { |name| ['g:additional_category', name] }
+        end
 
-            xml.tag!('g:additional_product_type', pretty_name)
-          end
+        # Names are read in the feed locale; the service is built per locale, so the cache is too.
+        def taxon_names(taxon)
+          @taxon_names ||= {}
+          @taxon_names[taxon.id] ||= taxon.self_and_ancestors.where.not(parent_id: nil).map(&:name).compact_blank
         end
 
         def build_xml(product)
@@ -155,10 +163,6 @@ module SpreeFeeds
           country&.currency&.iso_code
         end
 
-        def product_has_variants?(product, currency)
-          product.variants_and_option_values(currency).any?
-        end
-
         def price_tags_xml(xml, price_obj, product, currency)
           if obj_on_sale(product, price_obj)
             regular_price = "#{price_obj.compare_at_price} #{currency}"
@@ -196,15 +200,15 @@ module SpreeFeeds
 
         # Metafields, tags and public metadata often carry the same attribute (e.g. style both as
         # a metafield and as a tag), so everything is collected first and each tag/value pair is sent once.
-        def attributes_xml(xml, product)
-          (metafield_attribute_pairs(product) + public_metadata_attribute_pairs(product)).uniq.each do |xml_key, value|
-            xml.tag!(xml_key, value)
-          end
+        # extra_pairs (taxon categories) join the same list, so a "Bestsellery" tag and taxon is sent once.
+        def attributes_xml(xml, product, extra_pairs = [])
+          pairs = metafield_attribute_pairs(product) + public_metadata_attribute_pairs(product) + extra_pairs
+          pairs.uniq.each { |xml_key, value| xml.tag!(xml_key, value) }
         end
 
         def metafield_attribute_pairs(product)
           Array(@metafields_with_keys[product.id]).flat_map do |prod_prop|
-            key = prod_prop[:key]
+            key = attribute_key(prod_prop[:key])
             value = prod_prop[:value]
             next [] if invalid_property?(value, key)
 
@@ -213,7 +217,8 @@ module SpreeFeeds
         end
 
         def public_metadata_attribute_pairs(product)
-          (product.public_metadata || {}).flat_map do |key, value|
+          (product.public_metadata || {}).flat_map do |raw_key, value|
+            key = attribute_key(raw_key)
             next [] if invalid_property?(value, key)
 
             if multi_value_properties.include?(key)
@@ -224,6 +229,10 @@ module SpreeFeeds
               attribute_pairs(key, [value])
             end
           end
+        end
+
+        def attribute_key(key)
+          key.to_s.match?(SUBTYPE_KEY_PATTERN) ? SUBTYPE_KEY : key
         end
 
         def multi_value_pairs(key, value)
@@ -260,7 +269,7 @@ module SpreeFeeds
         end
 
         def variants_to_feed(all_variants)
-          unique_variants = all_variants.uniq { |variant| variant_feed_key(variant) }
+          unique_variants = all_variants.uniq(&:sku)
           variants_with_images(unique_variants, all_variants)
         end
 
@@ -273,21 +282,7 @@ module SpreeFeeds
         end
 
         def find_preferred_variant(all_variants, variant)
-          key = variant_feed_key(variant)
-          all_variants.find { |x| variant_feed_key(x) == key && x.in_stock? } || variant
-        end
-
-        # Variants of different sizes can share one SKU, so a feed item is identified by SKU + size.
-        def variant_feed_key(variant)
-          [variant.sku, variant_size(variant)]
-        end
-
-        def feed_item_id(variant)
-          [variant.sku, variant_size(variant)].compact_blank.join('-')
-        end
-
-        def variant_size(variant)
-          variant.option_values.find { |ov| ov.option_type.name.casecmp?(SIZE_OPTION_TYPE) }&.name
+          all_variants.find { |x| x.sku == variant.sku && x.in_stock? } || variant
         end
 
         def ensure_image_attached(variant, fallback_pool)

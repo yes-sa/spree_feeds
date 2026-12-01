@@ -8,12 +8,12 @@ module SpreeFeeds
           simple_type ores ore_color finish finish_color stones
           color for_whom themes style occasion collection quality milessimal_fineness tangle_type earring_clasp rozmiar
           possible_engraver metal days_completion_time subcategory material_color fineness main_color stones_color
-          stones_type completion_days length lenght additional_category
+          stones_type completion_days length lenght additional_category subtype
         ].freeze
 
         TAG_ATTRIBUTE_MAPPING = {
-          'simple_type' => 'c:simple_type',
           'subcategory' => 'c:subcategory',
+          'subtype' => 'c:subtype',
           'material_color' => 'c:material_color',
           'milessimal_fineness' => 'c:fineness',
           'fineness' => 'c:fineness',
@@ -38,37 +38,44 @@ module SpreeFeeds
           ores stones for_whom themes style occasion
         ].freeze
 
+        # A product with variants is sent only as its variants: the master SKU of a sized product is
+        # virtual (size 00). A product without variants is sold through its master, whose SKU is real.
         def product_body(product, currency, xml_builder)
           I18n.with_locale(@locale) do
-            if product_has_variants?(product, currency)
-              build_variants_xml(product, xml_builder, currency)
+            categories = additional_category_pairs(product)
+
+            if product.has_variants?
+              build_variants_xml(product, xml_builder, currency, categories)
             elsif eligible_price?(product, currency)
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
-                attributes_xml(xml, product)
-                additional_categories(xml, product)
+                attributes_xml(xml, product, categories)
               end
             end
           end
         end
 
-        def build_variants_xml(product, xml_builder, currency)
-          variants_to_feed(product.variants).each do |variant|
+        # One item per SKU, so g:id and g:sku are always the same value.
+        def build_variants_xml(product, xml_builder, currency, categories)
+          variants = product.variants.to_a.select { |variant| variant.sku.present? }
+
+          variants_to_feed(variants).each do |variant|
             next unless eligible_price?(variant, currency)
 
             xml_builder.item do |xml|
-              variant_xml(xml, variant, product, currency)
+              variant_xml(xml, variant, product, currency, variants.select { |v| v.sku == variant.sku })
               variant_options_xml(xml, variant)
-              attributes_xml(xml, product)
-              additional_categories(xml, product)
+              attributes_xml(xml, product, categories)
             end
           end
         end
 
-        def variant_xml(xml, variant, product, currency) # rubocop:disable Metrics/AbcSize
+        # stock_variants: every variant sharing the SKU; the item is in stock when any of them has stock.
+        def variant_xml(xml, variant, product, currency, stock_variants = [variant])
           slug = I18n.with_locale(I18n.locale) { product.slug }
+          quantity = stock_variants.sum { |stock_variant| feed_quantity(stock_variant) }
 
-          xml.tag!('g:id', feed_item_id(variant))
+          xml.tag!('g:id', variant.sku)
           xml.tag!('g:brand', I18n.t('brand_name'))
           xml.tag!('g:gender', 'unisex')
           xml.tag!('g:title', wrap_cdata(product.name))
@@ -76,8 +83,7 @@ module SpreeFeeds
           xml.tag!('g:description', wrap_cdata(product.description))
           xml.tag!('g:image_link', image_url(variant, 0))
           xml.tag!('g:hover_image_link', image_url(variant, 1))
-          xml.tag!('g:availability', variant.in_stock? ? 'in_stock' : 'out_of_stock')
-          xml.tag!('g:quantity', feed_quantity(variant))
+          availability_xml(xml, quantity)
           price_tags_xml(xml, variant.price_in(currency), product, currency)
           xml.tag!('g:sku', variant.sku)
           xml.tag!('c:variant_id', variant.id)
@@ -98,8 +104,7 @@ module SpreeFeeds
           xml.tag!('g:description', wrap_cdata(product.description))
           xml.tag!('g:image_link', image_url(product, 0))
           xml.tag!('g:hover_image_link', image_url(product, 1))
-          xml.tag!('g:availability', product.in_stock? ? 'in_stock' : 'out_of_stock')
-          xml.tag!('g:quantity', feed_quantity(product))
+          availability_xml(xml, feed_quantity(product))
           price_tags_xml(xml, product.price_in(currency), product, currency)
           xml.tag!('g:sku', product.sku)
           # A product without variants is sold through its master variant
@@ -160,6 +165,12 @@ module SpreeFeeds
 
           omnibus_price = price_obj.variant&.public_metadata&.fetch('omnibus_directive_price', nil)
           xml.tag!('g:omnibus_price', "#{omnibus_price} #{currency}") if omnibus_price.present?
+        end
+
+        # Availability follows the stock entries, so in_stock always comes with a positive quantity.
+        def availability_xml(xml, quantity)
+          xml.tag!('g:availability', quantity.positive? ? 'in_stock' : 'out_of_stock')
+          xml.tag!('g:quantity', quantity)
         end
 
         def feed_quantity(item)

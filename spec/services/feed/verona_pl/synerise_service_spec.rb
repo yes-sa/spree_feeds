@@ -32,7 +32,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       expect(service.send(:default_mapping)).to include(
         'stones_color' => 'c:stones_color',
         'material_color' => 'c:material_color',
-        'simple_type' => 'c:simple_type',
+        'simple_type' => 'g:product_type',
         'style' => 'c:style',
         'length' => 'c:length'
       )
@@ -224,6 +224,39 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     end
   end
 
+  describe 'subtype' do
+    def attributes_for(product)
+      service.instance_variable_set(:@metafields_with_keys, service.send(:fetch_metafield_properties, [product]))
+      xml = Builder::XmlMarkup.new
+      service.send(:attributes_xml, xml, product)
+      xml.target!
+    end
+
+    it 'sends every subtype_* tag as c:subtype' do
+      product = create(:product, tag_list: %w[subtype_rings/wielokamieniowy subtype_earrings/sztyfty subtype/klasyczny])
+
+      expect(attributes_for(product)).to eq(
+        '<c:subtype>Wielokamieniowy</c:subtype><c:subtype>Sztyfty</c:subtype><c:subtype>Klasyczny</c:subtype>'
+      )
+    end
+
+    it 'sends a subtype stored as a metafield or in public metadata as c:subtype' do
+      service.instance_variable_set(:@metafields_with_keys, { 1 => [{ key: 'subtype_rings', value: 'obrączka' }] })
+      xml = Builder::XmlMarkup.new
+      product = instance_double(Spree::Product, id: 1, public_metadata: { 'subtype_necklaces' => 'celebrytka' })
+
+      service.send(:attributes_xml, xml, product)
+
+      expect(xml.target!).to eq('<c:subtype>Obrączka</c:subtype><c:subtype>Celebrytka</c:subtype>')
+    end
+
+    it 'skips subtype placeholders' do
+      product = create(:product, tag_list: %w[subtype_rings/brak subtype_rings/nil])
+
+      expect(attributes_for(product)).to eq('')
+    end
+  end
+
   describe 'engraver format' do
     def metafields_output(key, value)
       service.instance_variable_set(:@metafields_with_keys, { 1 => [{ key: key, value: value }] })
@@ -320,7 +353,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         'c:occasion=Na prezent', 'c:occasion=Urodziny',
         'c:style=Elegancki', 'c:style=Klasyczny',
         'c:stones=Szkło', 'c:stones=Cyrkonia',
-        'c:simple_type=Bransoletki',
+        'g:product_type=Bransoletki',
         'c:stones_color=Niebieski / swiss blue', 'c:stones_color=Bezbarwny'
       )
     end
@@ -332,7 +365,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     end
   end
 
-  describe 'variant id with size' do
+  describe 'one item per variant sku' do
     let(:store) { instance_double(Spree::Store, id: 1, storefront_url: 'https://verona.pl') }
     let(:price) { instance_double(Spree::Price, amount: 100, compare_at_price: nil) }
     let(:product) do
@@ -343,14 +376,14 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       instance_double(Spree::OptionValue, name: name, option_type: instance_double(Spree::OptionType, name: type))
     end
 
-    def build_variant(sku:, size: nil, in_stock: true)
+    def build_variant(sku:, size: nil, on_hand: 1)
       instance_double(
         Spree::Variant,
         id: 600 + size.to_i,
         sku: sku,
         option_values: [option_value('color', 'Złoty'), (option_value('size', size) if size)].compact,
-        in_stock?: in_stock,
-        total_on_hand: 1,
+        in_stock?: on_hand.positive?,
+        total_on_hand: on_hand,
         price_in: price,
         public_metadata: { 'images' => [{ 'url' => 'img.jpg' }] },
         height: nil,
@@ -359,9 +392,9 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       )
     end
 
-    def variant_xml_output(variant)
+    def variant_xml_output(variant, stock_variants = [variant])
       xml = Builder::XmlMarkup.new
-      service.send(:variant_xml, xml, variant, product, 'PLN')
+      service.send(:variant_xml, xml, variant, product, 'PLN', stock_variants)
       xml.target!
     end
 
@@ -370,35 +403,114 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       service.instance_variable_set(:@locale, 'pl')
     end
 
-    it 'builds g:id from sku and size' do
-      output = variant_xml_output(build_variant(sku: 'PK12345-Z0000-000000-000', size: '19'))
+    it 'sends the variant sku as both g:id and g:sku' do
+      output = variant_xml_output(build_variant(sku: 'PK12345-ZK019-000000-000', size: '19'))
 
       expect(output).to include(
-        '<g:id>PK12345-Z0000-000000-000-19</g:id>',
-        '<g:sku>PK12345-Z0000-000000-000</g:sku>',
+        '<g:id>PK12345-ZK019-000000-000</g:id>',
+        '<g:sku>PK12345-ZK019-000000-000</g:sku>',
         '<c:variant_id>619</c:variant_id>'
       )
     end
 
-    it 'uses the sku alone as g:id when the variant has no size' do
-      output = variant_xml_output(build_variant(sku: 'PK12345-Z0000-000000-000'))
+    it 'sends variants sharing one sku once, preferring the one in stock' do
+      out_of_stock = build_variant(sku: 'PK12345', size: '12', on_hand: 0)
+      in_stock = build_variant(sku: 'PK12345', size: '13', on_hand: 2)
+      other = build_variant(sku: 'PK67890', size: '14')
 
-      expect(output).to include('<g:id>PK12345-Z0000-000000-000</g:id>')
+      expect(service.send(:variants_to_feed, [out_of_stock, in_stock, other])).to eq([in_stock, other])
     end
 
-    it 'keeps every size of variants sharing one sku' do
-      variants = %w[12 13 14].map { |size| build_variant(sku: 'PK12345', size: size) }
+    it 'takes availability and quantity from the stock of every variant sharing the sku' do
+      sold_out = build_variant(sku: 'PK12345', size: '12', on_hand: 0)
+      in_stock = build_variant(sku: 'PK12345', size: '13', on_hand: 2)
 
-      feed_variants = service.send(:variants_to_feed, variants)
-
-      expect(feed_variants.map { |v| service.send(:feed_item_id, v) }).to eq(%w[PK12345-12 PK12345-13 PK12345-14])
+      expect(variant_xml_output(sold_out, [sold_out, in_stock])).to include(
+        '<g:availability>in_stock</g:availability>',
+        '<g:quantity>2</g:quantity>'
+      )
     end
 
-    it 'still collapses duplicates of the same sku and size, preferring the one in stock' do
-      out_of_stock = build_variant(sku: 'PK12345', size: '12', in_stock: false)
-      in_stock = build_variant(sku: 'PK12345', size: '12', in_stock: true)
+    it 'is out of stock when no variant has stock entries, even when inventory is not tracked' do
+      variant = build_variant(sku: 'PK12345', size: '12')
+      allow(variant).to receive_messages(total_on_hand: BigDecimal::INFINITY, in_stock?: true, stock_items: [])
 
-      expect(service.send(:variants_to_feed, [out_of_stock, in_stock])).to eq([in_stock])
+      expect(variant_xml_output(variant)).to include(
+        '<g:availability>out_of_stock</g:availability>',
+        '<g:quantity>0</g:quantity>'
+      )
+    end
+  end
+
+  describe 'product items' do
+    let(:store) { Spree::Store.default || create(:store) }
+    let(:product) { create(:product, sku: 'PK12345-ZK000-000000-000', price: 100) }
+
+    def feed_for(product)
+      service.instance_variable_set(:@store, store)
+      service.instance_variable_set(:@locale, 'en')
+      service.instance_variable_set(:@metafields_with_keys, {})
+      xml = Builder::XmlMarkup.new
+      service.send(:product_body, product, 'USD', xml)
+      xml.target!
+    end
+
+    it 'never sends the virtual master sku of a product with variants' do
+      create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+      create(:variant, product: product, sku: 'PK12345-ZK013-000000-000', price: 100)
+
+      ids = feed_for(product.reload).scan(%r{<g:id>([^<]*)</g:id>}).flatten
+
+      expect(ids).to contain_exactly('PK12345-ZK012-000000-000', 'PK12345-ZK013-000000-000')
+    end
+
+    it 'sends nothing instead of the master when no variant has a price' do
+      variant = create(:variant, product: product, sku: 'PK12345-ZK012-000000-000')
+      variant.prices.delete_all
+
+      expect(feed_for(product.reload)).to eq('')
+    end
+
+    it 'sends the master of a product without variants' do
+      ids = feed_for(product).scan(%r{<g:id>([^<]*)</g:id>}).flatten
+
+      expect(ids).to eq(['PK12345-ZK000-000000-000'])
+    end
+  end
+
+  describe 'additional categories from taxons' do
+    let(:taxonomy) { create(:taxonomy, name: 'Kategorie') }
+    let(:rings) { create(:taxon, name: 'Pierścionki', taxonomy: taxonomy, parent: taxonomy.root) }
+    let(:engagement) { create(:taxon, name: 'Zaręczynowe', taxonomy: taxonomy, parent: rings) }
+    let(:bestsellers) { create(:taxon, name: 'Bestsellery', taxonomy: taxonomy, parent: taxonomy.root) }
+
+    def categories_for(product)
+      service.instance_variable_set(:@metafields_with_keys, service.send(:fetch_metafield_properties, [product]))
+      xml = Builder::XmlMarkup.new
+      service.send(:attributes_xml, xml, product, service.send(:additional_category_pairs, product))
+      xml.target!.scan(%r{<g:additional_category>([^<]*)</g:additional_category>}).flatten
+    end
+
+    it 'sends the name of every taxon and its parents, without the taxonomy root' do
+      product = create(:product, taxons: [engagement, bestsellers])
+
+      expect(categories_for(product)).to contain_exactly('Pierścionki', 'Zaręczynowe', 'Bestsellery')
+    end
+
+    it 'sends a category coming from both a tag and a taxon once' do
+      product = create(:product, taxons: [bestsellers], tag_list: %w[bestsellery])
+
+      expect(categories_for(product)).to eq(['Bestsellery'])
+    end
+
+    it 'no longer sends g:additional_product_type' do
+      product = create(:product, taxons: [engagement])
+      xml = Builder::XmlMarkup.new
+      service.instance_variable_set(:@metafields_with_keys, {})
+
+      service.send(:attributes_xml, xml, product, service.send(:additional_category_pairs, product))
+
+      expect(xml.target!).not_to include('additional_product_type')
     end
   end
 
