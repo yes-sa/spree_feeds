@@ -13,7 +13,7 @@ module SpreeFeeds
 
         TAG_ATTRIBUTE_MAPPING = {
           'subcategory' => 'c:subcategory',
-          'subtype' => 'c:subtype',
+          'subtype' => 'c:subcategory',
           'material_color' => 'c:material_color',
           'milessimal_fineness' => 'c:fineness',
           'fineness' => 'c:fineness',
@@ -49,7 +49,7 @@ module SpreeFeeds
             elsif eligible_price?(product, currency)
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
-                attributes_xml(xml, product, categories)
+                attributes_xml(xml, product, categories, variant_completion_days_pairs(product.master))
               end
             end
           end
@@ -65,7 +65,7 @@ module SpreeFeeds
             xml_builder.item do |xml|
               variant_xml(xml, variant, product, currency, variants.select { |v| v.sku == variant.sku })
               variant_options_xml(xml, variant)
-              attributes_xml(xml, product, categories)
+              attributes_xml(xml, product, categories, variant_completion_days_pairs(variant))
             end
           end
         end

@@ -17,10 +17,13 @@ module SpreeFeeds
         BOOLEAN_KEYS = %w[possible_engraver].freeze
         BOOLEAN_STRINGS = %w[true false].freeze
 
-        # Subtypes come per product type (subtype_rings/wielokamieniowy, subtype_earrings/...),
-        # Synerise gets them all as one attribute.
+        # Subtypes come per product type (subtype_rings/wielokamieniowy, Subtype_earrings/...),
+        # Synerise gets them all as one attribute, c:subcategory. Matched case-insensitively.
         SUBTYPE_KEY = 'subtype'.freeze
-        SUBTYPE_KEY_PATTERN = /\Asubtype/
+        SUBTYPE_KEY_PATTERN = /\Asubtype/i
+
+        # Keys of a variant's own completion days (variant metafield or variant public metadata).
+        VARIANT_COMPLETION_DAYS_KEYS = %w[days_completion_time completion_days].freeze
 
         # Keys inside hashes of multi-value attributes (stones) mapped to the attribute they belong to.
         NESTED_ATTRIBUTE_KEYS = { 'stone' => 'stones', 'color' => 'stones_color' }.freeze
@@ -59,6 +62,7 @@ module SpreeFeeds
               xml.language(@locale.downcase)
               @store.products.active.in_batches(of: 1000).each do |product_batch|
                 @metafields_with_keys = fetch_metafield_properties(product_batch)
+                @variant_completion_days = fetch_variant_completion_days(product_batch)
                 product_batch.each do |product|
                   xml << build_xml(product)
                   progress_bar.increment
@@ -201,9 +205,36 @@ module SpreeFeeds
         # Metafields, tags and public metadata often carry the same attribute (e.g. style both as
         # a metafield and as a tag), so everything is collected first and each tag/value pair is sent once.
         # extra_pairs (taxon categories) join the same list, so a "Bestsellery" tag and taxon is sent once.
-        def attributes_xml(xml, product, extra_pairs = [])
+        # item_pairs belong to the item itself (a variant's completion days) and replace the product's
+        # pairs with the same tag, so the item never gets two different values of it.
+        def attributes_xml(xml, product, extra_pairs = [], item_pairs = [])
+          item_tags = item_pairs.map(&:first)
           pairs = metafield_attribute_pairs(product) + public_metadata_attribute_pairs(product) + extra_pairs
+          pairs = pairs.reject { |xml_key, _| item_tags.include?(xml_key) } + item_pairs
           pairs.uniq.each { |xml_key, value| xml.tag!(xml_key, value) }
+        end
+
+        # Completion days set on the variant itself (for a product without variants: its master).
+        # The variant metafield comes first, the variant's public metadata is the fallback.
+        def variant_completion_days_pairs(variant)
+          value = @variant_completion_days&.dig(variant.id).presence ||
+                  (variant.public_metadata || {})['days_completion_time']
+          return [] if invalid_property?(value, 'days_completion_time')
+
+          attribute_pairs('days_completion_time', [value])
+        end
+
+        # @return [Hash{Integer => String}] { variant_id => completion days } for every variant of the batch
+        def fetch_variant_completion_days(products)
+          variant_ids = ::Spree::Variant.where(product_id: products.map(&:id)).pluck(:id)
+          return {} if variant_ids.empty?
+
+          ::Spree::Metafield
+            .where(resource_type: ::Spree::Variant.polymorphic_name, resource_id: variant_ids)
+            .joins(:metafield_definition)
+            .where(spree_metafield_definitions: { key: VARIANT_COMPLETION_DAYS_KEYS })
+            .pluck('spree_metafields.resource_id', 'spree_metafields.value')
+            .each_with_object({}) { |(variant_id, value), result| result[variant_id] ||= value.presence }
         end
 
         def metafield_attribute_pairs(product)

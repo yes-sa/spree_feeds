@@ -232,22 +232,37 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       xml.target!
     end
 
-    it 'sends every subtype_* tag as c:subtype' do
+    it 'sends every subtype_* tag as c:subcategory' do
       product = create(:product, tag_list: %w[subtype_rings/wielokamieniowy subtype_earrings/sztyfty subtype/klasyczny])
 
       expect(attributes_for(product)).to eq(
-        '<c:subtype>Wielokamieniowy</c:subtype><c:subtype>Sztyfty</c:subtype><c:subtype>Klasyczny</c:subtype>'
+        '<c:subcategory>Wielokamieniowy</c:subcategory><c:subcategory>Sztyfty</c:subcategory>' \
+        '<c:subcategory>Klasyczny</c:subcategory>'
       )
     end
 
-    it 'sends a subtype stored as a metafield or in public metadata as c:subtype' do
+    it 'matches Subtype_ keys regardless of case' do
+      product = create(:product, tag_list: %w[Subtype_rings/sygnet SUBTYPE_earrings/kółka])
+
+      expect(attributes_for(product)).to eq(
+        '<c:subcategory>Sygnet</c:subcategory><c:subcategory>Kółka</c:subcategory>'
+      )
+    end
+
+    it 'sends a value coming both as a subtype and as a subcategory once' do
+      product = create(:product, tag_list: %w[subtype_rings/sygnet subcategory/Sygnet])
+
+      expect(attributes_for(product)).to eq('<c:subcategory>Sygnet</c:subcategory>')
+    end
+
+    it 'sends a subtype stored as a metafield or in public metadata as c:subcategory' do
       service.instance_variable_set(:@metafields_with_keys, { 1 => [{ key: 'subtype_rings', value: 'obrączka' }] })
       xml = Builder::XmlMarkup.new
       product = instance_double(Spree::Product, id: 1, public_metadata: { 'subtype_necklaces' => 'celebrytka' })
 
       service.send(:attributes_xml, xml, product)
 
-      expect(xml.target!).to eq('<c:subtype>Obrączka</c:subtype><c:subtype>Celebrytka</c:subtype>')
+      expect(xml.target!).to eq('<c:subcategory>Obrączka</c:subcategory><c:subcategory>Celebrytka</c:subcategory>')
     end
 
     it 'skips subtype placeholders' do
@@ -475,6 +490,73 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       ids = feed_for(product).scan(%r{<g:id>([^<]*)</g:id>}).flatten
 
       expect(ids).to eq(['PK12345-ZK000-000000-000'])
+    end
+  end
+
+  describe 'completion days' do
+    let(:store) { Spree::Store.default || create(:store) }
+    let(:product) { create(:product, sku: 'PK12345-ZK000-000000-000', price: 100) }
+
+    def create_variant_metafield(variant, key, value)
+      definition = Spree::MetafieldDefinition.find_or_create_by!(
+        resource_type: 'Spree::Variant', namespace: 'variant', key: key
+      ) do |record|
+        record.name = key.titleize
+        record.metafield_type = 'Spree::Metafields::ShortText'
+        record.display_on = 'both'
+      end
+      Spree::Metafields::ShortText.create!(resource: variant, metafield_definition: definition, value: value)
+    end
+
+    # { g:id => [c:completion_days, ...] } for every item of the product
+    def completion_days_by_item(product, product_attributes = [])
+      service.instance_variable_set(:@store, store)
+      service.instance_variable_set(:@locale, 'en')
+      service.instance_variable_set(:@metafields_with_keys, { product.id => product_attributes })
+      service.instance_variable_set(:@variant_completion_days, service.send(:fetch_variant_completion_days, [product]))
+      xml = Builder::XmlMarkup.new
+      service.send(:product_body, product, 'USD', xml)
+
+      xml.target!.scan(%r{<item>.*?</item>}m).to_h do |item|
+        [item[%r{<g:id>([^<]*)</g:id>}, 1], item.scan(%r{<c:completion_days>([^<]*)</c:completion_days>}).flatten]
+      end
+    end
+
+    it 'sends the completion days of each variant, falling back to the product value' do
+      from_metafield = create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+      from_metadata = create(:variant, product: product, sku: 'PK12345-ZK013-000000-000', price: 100)
+      create(:variant, product: product, sku: 'PK12345-ZK014-000000-000', price: 100)
+      create_variant_metafield(from_metafield, 'days_completion_time', '5')
+      from_metadata.update_column(:public_metadata, { 'days_completion_time' => 7 })
+
+      expect(completion_days_by_item(product.reload, [{ key: 'completion_days', value: '3' }])).to eq(
+        'PK12345-ZK012-000000-000' => ['5'],
+        'PK12345-ZK013-000000-000' => ['7'],
+        'PK12345-ZK014-000000-000' => ['3']
+      )
+    end
+
+    it 'prefers the variant metafield over the variant public metadata' do
+      variant = create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+      create_variant_metafield(variant, 'days_completion_time', '5')
+      variant.update_column(:public_metadata, { 'days_completion_time' => '9' })
+
+      expect(completion_days_by_item(product.reload)).to eq('PK12345-ZK012-000000-000' => ['5'])
+    end
+
+    it 'sends the completion days of the master for a product without variants' do
+      product.master.update_column(:public_metadata, { 'days_completion_time' => '10' })
+
+      expect(completion_days_by_item(product.reload)).to eq('PK12345-ZK000-000000-000' => ['10'])
+    end
+
+    it 'skips a placeholder completion days value of a variant' do
+      variant = create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+      create_variant_metafield(variant, 'days_completion_time', 'brak')
+
+      expect(completion_days_by_item(product.reload, [{ key: 'completion_days', value: '3' }])).to eq(
+        'PK12345-ZK012-000000-000' => ['3']
+      )
     end
   end
 
