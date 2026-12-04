@@ -1,3 +1,4 @@
+require 'English'
 require 'countries'
 
 module SpreeFeeds
@@ -5,9 +6,27 @@ module SpreeFeeds
     module VeronaPl
       # Spree 5.x based feeds
       class BaseGenerateService
-        INVALID_PROPERTY_PREFIXES = [
-          'No finishe', 'Bez wykońc', 'Žádné doko', '{:stone=>"', 'BRAK'
-        ].freeze
+        # Values meaning "no data". Synerise indexes whatever we send, so the attribute is skipped
+        # instead (case-insensitive). Prefixes catch variants like "Brak kolekcji" or "Bez wykończeń/brak danych".
+        PLACEHOLDER_PREFIX_PATTERN = /\A(brak\b|bez wykończ|no finish|žádné doko|\{:stone=>)/
+        PLACEHOLDER_VALUES = %w[n/a na null nil undefined none test xxx].freeze
+        PUNCTUATION_ONLY_PATTERN = /\A[[:punct:][:space:]]*\z/
+
+        # Attributes Synerise expects as plain "true"/"false" regardless of how they are stored
+        # (metafield "False", tag "false", "0"/"1", JSON boolean).
+        BOOLEAN_KEYS = %w[possible_engraver].freeze
+        BOOLEAN_STRINGS = %w[true false].freeze
+
+        # Subtypes come per product type (subtype_rings/wielokamieniowy, subtype_earrings/...),
+        # Synerise gets them all as one attribute.
+        SUBTYPE_KEY = 'subtype'.freeze
+        SUBTYPE_KEY_PATTERN = /\Asubtype/
+
+        # Keys inside hashes of multi-value attributes (stones) mapped to the attribute they belong to.
+        NESTED_ATTRIBUTE_KEYS = { 'stone' => 'stones', 'color' => 'stones_color' }.freeze
+
+        # Plain product tags (without "key/value") sent as additional_category, matched case-insensitively.
+        ADDITIONAL_CATEGORY_TAGS = { 'bestsellery' => 'Bestsellery', 'nowości' => 'Nowości' }.freeze
 
         XML_KEY_MAP = {
           'simple_type' => 'g:product_type',
@@ -52,12 +71,16 @@ module SpreeFeeds
 
         private
 
-        def additional_categories(xml, product)
-          product.taxons.pluck(:pretty_name).each do |pretty_name|
-            next if pretty_name.blank?
+        # Every taxon the product is in, with its parents: Biżuteria > Pierścionki > Zaręczynowe sends
+        # Biżuteria, Pierścionki and Zaręczynowe. Roots only name the taxonomy (e.g. Kategorie) and are skipped.
+        def additional_category_pairs(product)
+          product.taxons.flat_map { |taxon| taxon_names(taxon) }.uniq.map { |name| ['g:additional_category', name] }
+        end
 
-            xml.tag!('g:additional_product_type', pretty_name)
-          end
+        # Names are read in the feed locale; the service is built per locale, so the cache is too.
+        def taxon_names(taxon)
+          @taxon_names ||= {}
+          @taxon_names[taxon.id] ||= taxon.self_and_ancestors.where.not(parent_id: nil).map(&:name).compact_blank
         end
 
         def build_xml(product)
@@ -103,8 +126,31 @@ module SpreeFeeds
             en: 'Find out about new products first! Always be in the know when new products become available',
             sk: 'Najprv sa informujte o nových produktoch! Vždy buďte informovaní, keď budú k dispozícii nové produkty',
             cs: 'Nejprve se informujte o nových produktech! Buďte vždy informováni, když budou k dispozici nové produkty',
-            pl: 'bajojajo'
+            pl: feed_version
           }[locale.to_sym]
+        end
+
+        # Temporary channel description: shows which code generated the feed, e.g. "spree_feeds 0.0.1 fd742a6"
+        def feed_version
+          ['spree_feeds', SpreeFeeds::VERSION, gem_revision].compact.join(' ')
+        end
+
+        def gem_revision
+          spec = Gem.loaded_specs['spree_feeds']
+          return unless spec
+
+          # Installed from git by bundler: .../bundler/gems/spree_feeds-<sha>
+          revision = File.basename(spec.full_gem_path)[/-(\h{7,})\z/, 1]
+          revision ||= git_head(spec.full_gem_path)
+          revision&.first(7)
+        end
+
+        # Local path checkout (development)
+        def git_head(path)
+          output = IO.popen(['git', '-C', path, 'rev-parse', '--short=7', 'HEAD'], err: File::NULL, &:read)
+          output.strip.presence if $CHILD_STATUS&.success?
+        rescue SystemCallError
+          nil
         end
 
         def effective_currency
@@ -115,10 +161,6 @@ module SpreeFeeds
           country_code = @store.code.include?('.') ? @store.code.split('.').first : @store.code.split('-').last.downcase
           country = ISO3166::Country[country_code]
           country&.currency&.iso_code
-        end
-
-        def product_has_variants?(product, currency)
-          product.variants_and_option_values(currency).any?
         end
 
         def price_tags_xml(xml, price_obj, product, currency)
@@ -156,56 +198,73 @@ module SpreeFeeds
           obj.price_in(currency).amount&.positive?
         end
 
-        def metafields_xml(xml, product)
-          @metafields_with_keys[product.id]&.each do |prod_prop|
-            key   = prod_prop[:key]
+        # Metafields, tags and public metadata often carry the same attribute (e.g. style both as
+        # a metafield and as a tag), so everything is collected first and each tag/value pair is sent once.
+        # extra_pairs (taxon categories) join the same list, so a "Bestsellery" tag and taxon is sent once.
+        def attributes_xml(xml, product, extra_pairs = [])
+          pairs = metafield_attribute_pairs(product) + public_metadata_attribute_pairs(product) + extra_pairs
+          pairs.uniq.each { |xml_key, value| xml.tag!(xml_key, value) }
+        end
+
+        def metafield_attribute_pairs(product)
+          Array(@metafields_with_keys[product.id]).flat_map do |prod_prop|
+            key = attribute_key(prod_prop[:key])
             value = prod_prop[:value]
-            next if invalid_property?(value, key)
+            next [] if invalid_property?(value, key)
 
-            xml_key = default_mapping.fetch(key, "c:#{key}")
+            attribute_pairs(key, split_values(key, value))
+          end
+        end
 
-            if multi_value_properties.include?(key) && value.include?(',')
-              value.split(',').map(&:strip).each do |individual_value|
-                xml.tag!(xml_key, individual_value.capitalize)
-              end
+        def public_metadata_attribute_pairs(product)
+          (product.public_metadata || {}).flat_map do |raw_key, value|
+            key = attribute_key(raw_key)
+            next [] if invalid_property?(value, key)
+
+            if multi_value_properties.include?(key)
+              multi_value_pairs(key, value)
+            elsif value.is_a?(Array)
+              []
             else
-              xml.tag!(xml_key, value.capitalize)
+              attribute_pairs(key, [value])
             end
           end
         end
 
-        def public_metadata_xml(xml, product)
-          product.public_metadata&.each do |key, value|
-            next if invalid_property?(value, key)
+        def attribute_key(key)
+          key.to_s.match?(SUBTYPE_KEY_PATTERN) ? SUBTYPE_KEY : key
+        end
 
-            xml_key = default_mapping.fetch(key, "c:#{key}")
+        def multi_value_pairs(key, value)
+          return attribute_pairs(key, split_values(key, value)) if value.is_a?(String)
 
-            if multi_value_properties.include?(key) && value.include?(',')
-              value.split(',').map(&:strip).each do |individual_value|
-                next if individual_value.blank?
+          Array.wrap(value).flat_map do |item|
+            item.is_a?(Hash) ? nested_attribute_pairs(item) : attribute_pairs(key, [item])
+          end
+        end
 
-                xml.tag!(xml_key, individual_value.capitalize)
-              end
-            elsif multi_value_properties.include?(key)
-              value.each do |individual_value|
-                if individual_value.is_a?(Hash)
-                  individual_value.each do |k, v|
-                    next if v.blank?
-                    xml_key = default_mapping.fetch(k, "c:#{k}")
+        # e.g. stones: [{ stone: 'Szkło', color: 'Bezbarwny', class: 'Brak danych/ inny', weight: '0.00ct' }]
+        # Only keys with a feed attribute of their own are kept, the rest is dropped.
+        def nested_attribute_pairs(hash)
+          hash.flat_map do |nested_key, value|
+            key = NESTED_ATTRIBUTE_KEYS[nested_key.to_s]
+            key ? attribute_pairs(key, [value]) : []
+          end
+        end
 
-                    xml.tag!(xml_key, v.capitalize)
-                  end
-                else
-                  next if individual_value.blank?
+        def split_values(key, value)
+          return [value] unless multi_value_properties.include?(key) && value.is_a?(String)
 
-                  xml.tag!(xml_key, individual_value.capitalize)
-                end
-              end
-            else
-              next if value.is_a?(Array) || value.blank?
+          value.split(',').map(&:strip)
+        end
 
-              xml.tag!(xml_key, value.capitalize)
-            end
+        def attribute_pairs(key, values)
+          xml_key = default_mapping.fetch(key, "c:#{key}")
+
+          values.filter_map do |value|
+            next if missing_value?(value) || (value.is_a?(String) && invalid_value?(value))
+
+            [xml_key, format_value(key, value)]
           end
         end
 
@@ -275,44 +334,54 @@ module SpreeFeeds
 
         def tag_attributes(product_ids)
           tag_rows = ActsAsTaggableOn::Tagging
-                     .where(taggable_id: product_ids)
+                     .where(taggable_id: product_ids, taggable_type: ::Spree::Product.polymorphic_name)
                      .joins(:tag)
                      .pluck('spree_taggings.taggable_id', 'spree_tags.name')
 
           tag_rows.group_by(&:first).transform_values do |entries|
-            entries.filter_map do |(_, tag_name)|
-              key, separator, value = tag_name.partition('/')
-              next if separator.blank? || key.blank? || value.blank?
-
-              value = ActiveModel::Type::Boolean.new.cast(value) ? 1 : 0 if %w[true false].include?(value.downcase)
-              { key: key, value: value.to_s }
-            end
+            entries.filter_map { |(_, tag_name)| tag_attribute(tag_name) }
           end
+        end
+
+        def tag_attribute(tag_name)
+          category = ADDITIONAL_CATEGORY_TAGS[tag_name.strip.downcase]
+          return { key: 'additional_category', value: category } if category
+
+          key, separator, value = tag_name.partition('/')
+          return if separator.blank? || key.blank? || value.blank?
+
+          { key: key, value: value }
         end
 
         def invalid_value?(value)
-          if value.is_a?(Hash)
-            value.values.reject do |v|
-              INVALID_PROPERTY_PREFIXES.any? { |prefix| v.start_with?(prefix) }
-            end
-          else
-            INVALID_PROPERTY_PREFIXES.any? { |prefix| value.start_with?(prefix) }
-          end
+          return false unless value.is_a?(String)
+
+          normalized = value.strip.downcase
+          normalized.match?(PUNCTUATION_ONLY_PATTERN) ||
+            PLACEHOLDER_VALUES.include?(normalized) ||
+            normalized.match?(PLACEHOLDER_PREFIX_PATTERN)
         end
 
+        # Placeholders are checked value by value in attribute_pairs, after splitting lists,
+        # so "brak, elegancki" still sends "Elegancki".
         def invalid_property?(value, key)
-          return true if value.blank? || value == 'nil' || valid_property_names.exclude?(key)
+          missing_value?(value) || valid_property_names.exclude?(key)
+        end
 
-          case value.class.name
-          when 'String'
-            return true if invalid_value?(value)
-          when 'Array'
-            return true unless value.reject{ |v| invalid_value?(v)}.empty?
-          when 'Hash'
-            return true if value.values.reject{ |v| invalid_value?(v)}.empty?
-          end
+        # `false` is a real value (e.g. engraver), only nil/empty means "no value".
+        def missing_value?(value)
+          value != false && value.blank?
+        end
 
-          false
+        def format_value(key, value)
+          string = value.to_s.strip
+          return ActiveModel::Type::Boolean.new.cast(string.downcase).to_s if boolean_value?(key, string)
+
+          string.capitalize
+        end
+
+        def boolean_value?(key, string)
+          BOOLEAN_KEYS.include?(key) || BOOLEAN_STRINGS.include?(string.downcase)
         end
 
         def promotion_ids
