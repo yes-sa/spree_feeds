@@ -34,11 +34,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
     type.constantize.create!(resource: resource, metafield_definition: definition, value: value)
   end
 
-  def set_legacy_metadata(resource, hash)
-    resource.update_column(:public_metadata, hash)
-    resource.reload
-  end
-
   describe '#image_url' do
     it 'reads the pim.images metafield' do
       set_images(product, images)
@@ -59,19 +54,8 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
       expect(service.send(:image_url, product, 1)).to eq('https://cdn.example.com/one.jpg')
     end
 
-    # The host application may not have run its backfill yet, and YesJewellery
-    # never will.
-    it 'falls back to the legacy public_metadata images' do
-      set_legacy_metadata(product, 'images' => images)
-
-      expect(service.send(:image_url, product, 0)).to eq('https://cdn.example.com/one.jpg')
-    end
-
-    it 'prefers the metafield over the legacy column' do
-      set_legacy_metadata(product, 'images' => [{ 'url' => 'https://cdn.example.com/legacy.jpg' }])
-      set_images(product, images)
-
-      expect(service.send(:image_url, product.reload, 0)).to eq('https://cdn.example.com/one.jpg')
+    it 'is nil for a product without the metafield' do
+      expect(service.send(:image_url, product, 0)).to be_nil
     end
   end
 
@@ -92,14 +76,39 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
       expect(service.send(:completion_time, variant)).to eq('5')
     end
 
-    it 'falls back to the legacy public_metadata key' do
-      set_legacy_metadata(variant, 'days_completion_time' => 7)
+    it 'is nil without the metafield' do
+      expect(service.send(:completion_time, variant)).to be_nil
+    end
+  end
 
-      expect(service.send(:completion_time, variant)).to eq(7)
+  describe '#omnibus_price' do
+    let(:variant) { create(:variant, product: product) }
+    let(:price) { variant.prices.first }
+
+    it 'reads the pim.omnibus_directive_price metafield of the price variant' do
+      create_metafield(variant, 'pim', 'omnibus_directive_price', 'Spree::Metafields::Number', '120')
+
+      expect(service.send(:omnibus_price, price).to_s).to eq('120')
     end
 
-    it 'is nil when neither source has a value' do
-      expect(service.send(:completion_time, variant)).to be_nil
+    it 'is nil without the metafield' do
+      expect(service.send(:omnibus_price, price)).to be_nil
+    end
+
+    it 'is served from the batch without a query' do
+      create_metafield(variant, 'pim', 'omnibus_directive_price', 'Spree::Metafields::Number', '120')
+      service.instance_variable_set(:@feed_metafields, service.send(:fetch_feed_metafields, [product]))
+      loaded_price = price
+
+      queries = 0
+      subscription = ActiveSupport::Notifications.subscribe('sql.active_record') do |*, payload|
+        queries += 1 unless payload[:name].in?(%w[SCHEMA TRANSACTION])
+      end
+      result = service.send(:omnibus_price, loaded_price)
+      ActiveSupport::Notifications.unsubscribe(subscription)
+
+      expect(result.to_s).to eq('120')
+      expect(queries).to eq(0)
     end
   end
 
@@ -123,7 +132,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
         :@metafields_with_keys, service.send(:fetch_metafield_properties, [product])
       )
       xml = Builder::XmlMarkup.new
-      service.send(:product_properties_xml, xml, product)
+      service.send(:attributes_xml, xml, product)
       xml.target!
     end
 
@@ -234,20 +243,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
       expect(xml.target!).to include(tag_for('collection', 'Spring'))
     end
 
-    # Still read for a host application that has not run its backfill.
-    it 'adds a property that only the legacy column holds' do
-      set_legacy_metadata(product, 'collection' => 'Spring')
-
-      expect(properties_xml(product)).to include(tag_for('collection', 'Spring'))
-    end
-
-    it 'does not repeat a value the legacy column shares with a metafield' do
-      set_property(product, 'pim', 'collection', 'Spring')
-      set_legacy_metadata(product, 'collection' => 'spring')
-
-      expect(tag_count(properties_xml(product.reload), tag_for('collection', 'Spring'))).to eq(1)
-    end
-
     it 'keeps a tag value that contains slashes of its own' do
       add_tag(product, 'earring_clasp/zatrzask/walizki')
 
@@ -258,6 +253,14 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
       set_property(product, 'pim', 'stones', '{:stone=>"x", :color=>"y"}')
 
       expect(properties_xml(product.reload)).to eq('')
+    end
+
+    # Only 'subtype' is whitelisted; the per-type keys become it after loading,
+    # so the whitelist query must not drop them.
+    it 'loads a per-type subtype metafield and sends it as c:subtype' do
+      set_property(product, 'pim', 'subtype_rings', 'obrączka')
+
+      expect(properties_xml(product.reload)).to include('<c:subtype>Obrączka</c:subtype>')
     end
 
     it 'leaves out a key the feed does not whitelist' do

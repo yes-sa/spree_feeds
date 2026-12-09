@@ -1,3 +1,4 @@
+require 'English'
 require 'countries'
 
 module SpreeFeeds
@@ -5,9 +6,27 @@ module SpreeFeeds
     module VeronaPl
       # Spree 5.x based feeds
       class BaseGenerateService
-        INVALID_PROPERTY_PREFIXES = [
-          'No finishe', 'Bez wykońc', 'Žádné doko', '{:stone=>"', 'BRAK'
-        ].freeze
+        # Values meaning "no data". Synerise indexes whatever we send, so the attribute is skipped
+        # instead (case-insensitive). Prefixes catch variants like "Brak kolekcji" or "Bez wykończeń/brak danych".
+        PLACEHOLDER_PREFIX_PATTERN = /\A(brak\b|bez wykończ|no finish|žádné doko|\{:stone=>)/
+        PLACEHOLDER_VALUES = %w[n/a na null nil undefined none test xxx].freeze
+        PUNCTUATION_ONLY_PATTERN = /\A[[:punct:][:space:]]*\z/
+        # A serialized hash ('{:stone=>"x", :color=>"y"}') is one broken value, not a list: split on
+        # commas, its fragments would each pass the placeholder check, so it is rejected whole.
+        SERIALIZED_HASH_PATTERN = /\A\s*\{:\w+=>/
+
+        # Attributes Synerise expects as plain "true"/"false" regardless of how they are stored
+        # (metafield "False", tag "false", "0"/"1", JSON boolean).
+        BOOLEAN_KEYS = %w[possible_engraver].freeze
+        BOOLEAN_STRINGS = %w[true false].freeze
+
+        # Subtypes come per product type (subtype_rings/wielokamieniowy, subtype_earrings/...),
+        # Synerise gets them all as one attribute.
+        SUBTYPE_KEY = 'subtype'.freeze
+        SUBTYPE_KEY_PATTERN = /\Asubtype/
+
+        # Plain product tags (without "key/value") sent as additional_category, matched case-insensitively.
+        ADDITIONAL_CATEGORY_TAGS = { 'bestsellery' => 'Bestsellery', 'nowości' => 'Nowości' }.freeze
 
         XML_KEY_MAP = {
           'simple_type' => 'g:product_type',
@@ -21,22 +40,21 @@ module SpreeFeeds
           'themes' => 'g:themes'
         }.freeze
 
-        # Product data that used to live in +public_metadata+ and is a metafield
-        # since Verona moved off that column (deprecated in Spree 5.6). Reads
-        # still fall back to the legacy column, so this works whether or not the
-        # host application has run its backfill yet.
-        #
-        # Keys are duplicated here rather than taken from the application --
-        # this gem also serves YesJewellery, which stays on public_metadata.
+        # Product and variant data the feed reads from metafields. Keys are
+        # duplicated here rather than taken from the host application, because
+        # the gem must not depend on its classes.
         PIM_NAMESPACE = 'pim'
         IMAGES_KEY = 'images'
+        OMNIBUS_KEY = 'omnibus_directive_price'
         VARIANT_NAMESPACE = 'variant'
         COMPLETION_TIME_KEY = 'days_completion_time'
 
         # Which metafields to batch-load per product batch, by resource type.
         FEED_METAFIELDS = {
           'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY]],
-          'Spree::Variant' => [[PIM_NAMESPACE, IMAGES_KEY], [VARIANT_NAMESPACE, COMPLETION_TIME_KEY]]
+          'Spree::Variant' => [
+            [PIM_NAMESPACE, IMAGES_KEY], [PIM_NAMESPACE, OMNIBUS_KEY], [VARIANT_NAMESPACE, COMPLETION_TIME_KEY]
+          ]
         }.freeze
 
         def initialize(store, locale)
@@ -72,12 +90,16 @@ module SpreeFeeds
 
         private
 
-        def additional_categories(xml, product)
-          product.taxons.pluck(:pretty_name).each do |pretty_name|
-            next if pretty_name.blank?
+        # Every taxon the product is in, with its parents: Biżuteria > Pierścionki > Zaręczynowe sends
+        # Biżuteria, Pierścionki and Zaręczynowe. Roots only name the taxonomy (e.g. Kategorie) and are skipped.
+        def additional_category_pairs(product)
+          product.taxons.flat_map { |taxon| taxon_names(taxon) }.uniq.map { |name| ['g:additional_category', name] }
+        end
 
-            xml.tag!('g:additional_product_type', pretty_name)
-          end
+        # Names are read in the feed locale; the service is built per locale, so the cache is too.
+        def taxon_names(taxon)
+          @taxon_names ||= {}
+          @taxon_names[taxon.id] ||= taxon.self_and_ancestors.where.not(parent_id: nil).map(&:name).compact_blank
         end
 
         def build_xml(product)
@@ -123,8 +145,31 @@ module SpreeFeeds
             en: 'Find out about new products first! Always be in the know when new products become available',
             sk: 'Najprv sa informujte o nových produktoch! Vždy buďte informovaní, keď budú k dispozícii nové produkty',
             cs: 'Nejprve se informujte o nových produktech! Buďte vždy informováni, když budou k dispozici nové produkty',
-            pl: 'bajojajo'
+            pl: feed_version
           }[locale.to_sym]
+        end
+
+        # Temporary channel description: shows which code generated the feed, e.g. "spree_feeds 0.0.1 fd742a6"
+        def feed_version
+          ['spree_feeds', SpreeFeeds::VERSION, gem_revision].compact.join(' ')
+        end
+
+        def gem_revision
+          spec = Gem.loaded_specs['spree_feeds']
+          return unless spec
+
+          # Installed from git by bundler: .../bundler/gems/spree_feeds-<sha>
+          revision = File.basename(spec.full_gem_path)[/-(\h{7,})\z/, 1]
+          revision ||= git_head(spec.full_gem_path)
+          revision&.first(7)
+        end
+
+        # Local path checkout (development)
+        def git_head(path)
+          output = IO.popen(['git', '-C', path, 'rev-parse', '--short=7', 'HEAD'], err: File::NULL, &:read)
+          output.strip.presence if $CHILD_STATUS&.success?
+        rescue SystemCallError
+          nil
         end
 
         def effective_currency
@@ -137,17 +182,13 @@ module SpreeFeeds
           country&.currency&.iso_code
         end
 
-        def product_has_variants?(product, currency)
-          product.variants_and_option_values(currency).any?
-        end
-
         def price_tags_xml(xml, price_obj, product, currency)
           if obj_on_sale(product, price_obj)
             regular_price = "#{price_obj.compare_at_price} #{currency}"
             xml.tag!('g:price', regular_price)
             xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
             # TODO: EK-433 https://yesbizuteria.atlassian.net/browse/EK-433
-            xml.tag!('g:omnibus_price', "#{price_obj.omnibus_price} #{currency}")
+            xml.tag!('g:omnibus_price', "#{omnibus_price(price_obj)} #{currency}")
           else
             xml.tag!('g:price', "#{price_obj.amount} #{currency}")
           end
@@ -175,73 +216,47 @@ module SpreeFeeds
           obj.price_in(currency).amount&.positive?
         end
 
-        # Properties reach a product from two sources (metafields and tags) and
-        # the same value often sits in both -- as one entry of a multi-value
-        # metafield ("Basic, Classic") and as a tag of its own ("themes/basic").
-        # +fetch_metafield_properties+ can only drop whole duplicate entries, so
-        # the split values are deduplicated here, where they become tags.
-        # Every source of product properties in one pass, so the same value
-        # cannot reach the feed twice. In order: the metafields and tags loaded
-        # for this batch by +fetch_metafield_properties+, then the legacy
-        # +public_metadata+ column for a host application that has not run its
-        # backfill yet. A value already emitted by an earlier source is skipped.
-        def product_properties_xml(xml, product)
-          emitted = Set.new
+        # Metafields and tags often carry the same attribute (e.g. style both as a metafield and as
+        # a tag), so everything is collected first and each tag/value pair is sent once.
+        # extra_pairs (taxon categories) join the same list, so a "Bestsellery" tag and taxon is sent once.
+        # Values are compared normalized and the first pair wins, so a metafield beats the same value
+        # from a tag.
+        def attributes_xml(xml, product, extra_pairs = [])
+          pairs = metafield_attribute_pairs(product) + extra_pairs
+          pairs
+            .uniq { |xml_key, value| [xml_key, normalized_property_part(value)] }
+            .each { |xml_key, value| xml.tag!(xml_key, value) }
+        end
 
-          product_properties(product).each do |prod_prop|
-            key   = prod_prop[:key]
+        # Metafields and tags loaded for the current batch by +fetch_metafield_properties+.
+        def metafield_attribute_pairs(product)
+          Array((@metafields_with_keys || {})[product.id]).flat_map do |prod_prop|
+            key = attribute_key(prod_prop[:key])
             value = prod_prop[:value]
-            # Checked before the split: INVALID_PROPERTY_PREFIXES matches the
-            # start of the whole value, e.g. a serialized '{:stone=>"...' hash
-            # whose fragments would each pass the check on their own.
-            next if invalid_property?(value, key)
+            next [] if invalid_property?(value, key)
 
-            xml_key = default_mapping.fetch(key, "c:#{key}")
-
-            property_values(key, value).each do |individual_value|
-              tag_value = individual_value.capitalize
-              next unless emitted.add?([xml_key, normalized_property_part(tag_value)])
-
-              xml.tag!(xml_key, tag_value)
-            end
+            attribute_pairs(key, split_values(key, value))
           end
         end
 
-        def product_properties(product)
-          batch = @metafields_with_keys && @metafields_with_keys[product.id]
-
-          Array(batch) + legacy_properties(product)
+        def attribute_key(key)
+          key.to_s.match?(SUBTYPE_KEY_PATTERN) ? SUBTYPE_KEY : key
         end
 
-        # The legacy +public_metadata+ column, flattened into the same
-        # { key:, value: } shape as the metafield and tag sources. Values are
-        # stringified here, so +invalid_value?+ never sees an Array.
-        # Drop this once every host application has run its backfill.
-        def legacy_properties(product)
-          legacy_public_metadata(product).flat_map do |key, value|
-            next [{ key: key, value: value.to_s }] unless value.is_a?(Array)
-            next [] unless multi_value_properties.include?(key)
+        def split_values(key, value)
+          return [value] unless multi_value_properties.include?(key) && value.is_a?(String)
 
-            legacy_multi_value_properties(key, value)
+          value.split(',').map(&:strip)
+        end
+
+        def attribute_pairs(key, values)
+          xml_key = default_mapping.fetch(key, "c:#{key}")
+
+          values.filter_map do |value|
+            next if missing_value?(value) || (value.is_a?(String) && invalid_value?(value))
+
+            [xml_key, format_value(key, value)]
           end
-        end
-
-        # An entry of a multi-value property may be a hash carrying its own
-        # keys (a stone and its attributes); those win over the outer key.
-        def legacy_multi_value_properties(key, values)
-          values.flat_map do |entry|
-            next entry.map { |k, v| { key: k, value: v.to_s } } if entry.is_a?(Hash)
-
-            [{ key: key, value: entry.to_s }]
-          end
-        end
-
-        # @return [Array<String>] the values this property puts in the feed: one
-        #   per entry for a multi-value property, otherwise the value itself
-        def property_values(key, value)
-          return [value] unless multi_value_properties.include?(key) && value.include?(',')
-
-          value.split(',').map(&:strip).reject(&:blank?)
         end
 
         def variants_to_feed(all_variants)
@@ -319,12 +334,17 @@ module SpreeFeeds
         end
 
         # Only whitelisted keys are read: +invalid_property?+ drops every other
-        # key anyway, and a batch covers 1000 products.
+        # key anyway, and a batch covers 1000 products. Subtypes are stored per
+        # product type (subtype_rings, ...) and become the whitelisted +subtype+
+        # only in +attribute_key+, so they are matched by prefix.
         def metafield_attributes(product_ids)
           ::Spree::Metafield
             .where(resource_type: 'Spree::Product', resource_id: product_ids)
             .joins(:metafield_definition)
-            .where(spree_metafield_definitions: { key: valid_property_names })
+            .where(
+              'spree_metafield_definitions.key IN (?) OR spree_metafield_definitions.key LIKE ?',
+              valid_property_names, "#{SUBTYPE_KEY}%"
+            )
             .pluck(
               'spree_metafields.resource_id',
               'spree_metafield_definitions.key',
@@ -340,23 +360,14 @@ module SpreeFeeds
         # +invalid_property?+ stays the gate for the key, as for any other
         # property value.
         def tag_attributes(product_ids)
-          ActsAsTaggableOn::Tagging
-            .where(taggable_type: 'Spree::Product', taggable_id: product_ids)
-            .joins(:tag)
-            .pluck('spree_taggings.taggable_id', 'spree_tags.name')
-            .group_by(&:first)
-            .transform_values do |entries|
-              entries.filter_map do |(_, tag_name)|
-                # +partition+, not +split+: only the first slash separates the
-                # key, so "earring_clasp/zatrzask/walizki" is the single value
-                # "zatrzask/walizki".
-                key, separator, value = tag_name.partition('/')
-                next if separator.blank? || key.blank? || value.blank?
+          tag_rows = ActsAsTaggableOn::Tagging
+                     .where(taggable_id: product_ids, taggable_type: ::Spree::Product.polymorphic_name)
+                     .joins(:tag)
+                     .pluck('spree_taggings.taggable_id', 'spree_tags.name')
 
-                value = ActiveModel::Type::Boolean.new.cast(value) ? 1 : 0 if %w[true false].include?(value.downcase)
-                { key: key, value: value.to_s }
-              end
-            end
+          tag_rows.group_by(&:first).transform_values do |entries|
+            entries.filter_map { |(_, tag_name)| tag_attribute(tag_name) }
+          end
         end
 
         # The sources spell the same value differently and the emitter
@@ -369,29 +380,51 @@ module SpreeFeeds
           value.to_s.downcase.gsub(/\s+/, ' ').strip
         end
 
-        def invalid_value?(value)
-          if value.is_a?(Hash)
-            value.values.reject do |v|
-              INVALID_PROPERTY_PREFIXES.any? { |prefix| v.start_with?(prefix) }
-            end
-          else
-            INVALID_PROPERTY_PREFIXES.any? { |prefix| value.start_with?(prefix) }
-          end
+        def tag_attribute(tag_name)
+          category = ADDITIONAL_CATEGORY_TAGS[tag_name.strip.downcase]
+          return { key: 'additional_category', value: category } if category
+
+          # +partition+, not +split+: only the first slash separates the key, so
+          # "earring_clasp/zatrzask/walizki" is the single value "zatrzask/walizki".
+          key, separator, value = tag_name.partition('/')
+          return if separator.blank? || key.blank? || value.blank?
+
+          { key: key, value: value }
         end
 
+        def invalid_value?(value)
+          return false unless value.is_a?(String)
+
+          normalized = value.strip.downcase
+          normalized.match?(PUNCTUATION_ONLY_PATTERN) ||
+            PLACEHOLDER_VALUES.include?(normalized) ||
+            normalized.match?(PLACEHOLDER_PREFIX_PATTERN)
+        end
+
+        # Placeholders are checked value by value in attribute_pairs, after splitting lists,
+        # so "brak, elegancki" still sends "Elegancki". A serialized hash is rejected before the split.
         def invalid_property?(value, key)
-          return true if value.blank? || value == 'nil' || valid_property_names.exclude?(key)
+          missing_value?(value) || valid_property_names.exclude?(key) || serialized_hash?(value)
+        end
 
-          case value.class.name
-          when 'String'
-            return true if invalid_value?(value)
-          when 'Array'
-            return true unless value.reject{ |v| invalid_value?(v)}.empty?
-          when 'Hash'
-            return true if value.values.reject{ |v| invalid_value?(v)}.empty?
-          end
+        def serialized_hash?(value)
+          value.is_a?(String) && value.match?(SERIALIZED_HASH_PATTERN)
+        end
 
-          false
+        # `false` is a real value (e.g. engraver), only nil/empty means "no value".
+        def missing_value?(value)
+          value != false && value.blank?
+        end
+
+        def format_value(key, value)
+          string = value.to_s.strip
+          return ActiveModel::Type::Boolean.new.cast(string.downcase).to_s if boolean_value?(key, string)
+
+          string.capitalize
+        end
+
+        def boolean_value?(key, string)
+          BOOLEAN_KEYS.include?(key) || BOOLEAN_STRINGS.include?(string.downcase)
         end
 
         def promotion_ids
@@ -405,8 +438,7 @@ module SpreeFeeds
           images_for(obj)[index]&.dig('url')
         end
 
-        # The PIM gtin lands on the +barcode+ column (ProductsWorker), so this
-        # never had anything to read from public_metadata.
+        # The PIM gtin lands on the +barcode+ column (ProductsWorker).
         #
         # @param
         # obj [Spree::Product, Spree::Variant]
@@ -422,25 +454,34 @@ module SpreeFeeds
           key = resource_key(obj)
           return @image_overrides[key] if @image_overrides&.key?(key)
 
-          parse_images(feed_metafield(obj, PIM_NAMESPACE, IMAGES_KEY)) || legacy_images(obj)
+          parse_images(feed_metafield(obj, PIM_NAMESPACE, IMAGES_KEY)) || []
         end
 
         def completion_time(obj)
-          feed_metafield(obj, VARIANT_NAMESPACE, COMPLETION_TIME_KEY).presence ||
-            legacy_public_metadata(obj)[COMPLETION_TIME_KEY]
+          feed_metafield(obj, VARIANT_NAMESPACE, COMPLETION_TIME_KEY).presence
+        end
+
+        # The Omnibus directive price PIM sends per variant (PricesWorker in the
+        # host application writes it to pim.omnibus_directive_price). Spree's own
+        # Price#prior_price is a different number: the lowest price of 30 days.
+        # Read by +variant_id+, so the price does not have to load its variant.
+        def omnibus_price(price_obj)
+          resource_metafield(['Spree::Variant', price_obj.variant_id], PIM_NAMESPACE, OMNIBUS_KEY).presence
+        end
+
+        def feed_metafield(obj, namespace, key)
+          resource_metafield(resource_key(obj), namespace, key)
         end
 
         # Reads the value batch-loaded for the current product batch. A loaded
         # batch is trusted even when it holds nothing for this record, so a feed
         # run costs no query per product or variant.
-        def feed_metafield(obj, namespace, key)
-          if @feed_metafields
-            return @feed_metafields.dig(resource_key(obj), "#{namespace}.#{key}")
-          end
+        def resource_metafield((resource_type, resource_id), namespace, key)
+          return @feed_metafields.dig([resource_type, resource_id], "#{namespace}.#{key}") if @feed_metafields
 
           ::Spree::Metafield
             .joins(:metafield_definition)
-            .where(resource_type: resource_key(obj).first, resource_id: obj.id)
+            .where(resource_type: resource_type, resource_id: resource_id)
             .find_by(spree_metafield_definitions: { namespace: namespace, key: key })
             &.value
         end
@@ -480,8 +521,7 @@ module SpreeFeeds
             )
         end
 
-        # @return [Array<Hash>, nil] nil when there is no metafield to read, so
-        #   the caller can fall back to the legacy column
+        # @return [Array<Hash>, nil] nil when there is no metafield or it does not parse
         def parse_images(raw)
           return if raw.blank?
 
@@ -489,19 +529,6 @@ module SpreeFeeds
           Array.wrap(parsed).select { |image| image.is_a?(Hash) }
         rescue JSON::ParserError
           nil
-        end
-
-        # Legacy source: +public_metadata+, deprecated in Spree 5.6. Drop both
-        # helpers once every host application has run its backfill.
-        def legacy_images(obj)
-          Array.wrap(legacy_public_metadata(obj)['images']).select { |image| image.is_a?(Hash) }
-        end
-
-        def legacy_public_metadata(obj)
-          return {} unless obj.respond_to?(:public_metadata)
-
-          metadata = obj.public_metadata
-          metadata.is_a?(Hash) ? metadata : {}
         end
 
         def resource_key(obj)
