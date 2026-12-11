@@ -58,7 +58,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         in_stock?: true,
         total_on_hand: 12,
         price_in: price,
-        public_metadata: {},
         height: nil,
         width: nil,
         depth: nil
@@ -69,6 +68,8 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     before do
       service.instance_variable_set(:@store, store)
       service.instance_variable_set(:@locale, 'pl')
+      # An empty batch: loaded, holding nothing, so no read falls back to a query.
+      service.instance_variable_set(:@feed_metafields, {})
     end
 
     it 'uses the g namespace for title, link and description' do
@@ -116,7 +117,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         in_stock?: true,
         total_on_hand: 23,
         price_in: price,
-        public_metadata: {},
         height: nil,
         width: nil,
         depth: nil
@@ -130,10 +130,10 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
   end
 
   describe 'placeholder values' do
-    def output_for(metafields, public_metadata = {})
+    def output_for(metafields)
       service.instance_variable_set(:@metafields_with_keys, { 1 => metafields })
       xml = Builder::XmlMarkup.new
-      service.send(:attributes_xml, xml, instance_double(Spree::Product, id: 1, public_metadata: public_metadata))
+      service.send(:attributes_xml, xml, instance_double(Spree::Product, id: 1))
       xml.target!
     end
 
@@ -163,21 +163,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     it 'drops only the placeholder from a multi-value attribute' do
       expect(output_for([{ key: 'style', value: 'elegancki, brak, -' }])).to eq('<c:style>Elegancki</c:style>')
       expect(output_for([{ key: 'style', value: 'brak, elegancki' }])).to eq('<c:style>Elegancki</c:style>')
-    end
-
-    it 'drops placeholders from public metadata lists and stone hashes' do
-      output = output_for(
-        [],
-        {
-          'occasion' => ['Na prezent', 'brak danych'],
-          'stones' => [{ 'stone' => 'Brak', 'color' => 'N/A' }, { 'stone' => 'Cyrkonia', 'color' => 'biały' }],
-          'finish_color' => 'Bez wykończeń/brak danych'
-        }
-      )
-
-      expect(output).to eq(
-        '<c:occasion>Na prezent</c:occasion><c:stones>Cyrkonia</c:stones><c:stones_color>Biały</c:stones_color>'
-      )
     end
   end
 
@@ -240,10 +225,13 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       )
     end
 
-    it 'sends a subtype stored as a metafield or in public metadata as c:subtype' do
-      service.instance_variable_set(:@metafields_with_keys, { 1 => [{ key: 'subtype_rings', value: 'obrączka' }] })
+    it 'sends subtypes stored as metafields as c:subtype' do
+      service.instance_variable_set(
+        :@metafields_with_keys,
+        { 1 => [{ key: 'subtype_rings', value: 'obrączka' }, { key: 'subtype_necklaces', value: 'celebrytka' }] }
+      )
       xml = Builder::XmlMarkup.new
-      product = instance_double(Spree::Product, id: 1, public_metadata: { 'subtype_necklaces' => 'celebrytka' })
+      product = instance_double(Spree::Product, id: 1)
 
       service.send(:attributes_xml, xml, product)
 
@@ -261,7 +249,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     def metafields_output(key, value)
       service.instance_variable_set(:@metafields_with_keys, { 1 => [{ key: key, value: value }] })
       xml = Builder::XmlMarkup.new
-      service.send(:attributes_xml, xml, instance_double(Spree::Product, id: 1, public_metadata: {}))
+      service.send(:attributes_xml, xml, instance_double(Spree::Product, id: 1))
       xml.target!
     end
 
@@ -279,16 +267,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
       expect(attributes).to include({ key: 'possible_engraver', value: 'False' })
       expect(metafields_output('possible_engraver', 'False')).to eq('<c:engraver>false</c:engraver>')
-    end
-
-    it 'sends false engraver stored as a boolean in public metadata' do
-      product = instance_double(Spree::Product, id: 1, public_metadata: { 'possible_engraver' => false })
-      service.instance_variable_set(:@metafields_with_keys, {})
-      xml = Builder::XmlMarkup.new
-
-      service.send(:attributes_xml, xml, product)
-
-      expect(xml.target!).to eq('<c:engraver>false</c:engraver>')
     end
   end
 
@@ -322,15 +300,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         { key: 'stones_color', value: 'bezbarwny' }
       ]
     end
-    let(:public_metadata) do
-      {
-        'stones' => [
-          { 'stone' => 'Szkło', 'color' => 'Niebieski / swiss blue', 'class' => 'Brak danych/ inny', 'weight' => '0.00ct' },
-          { 'stone' => 'Cyrkonia', 'color' => 'Bezbarwny', 'class' => 'Brak danych/ inny', 'weight' => '0.00ct' }
-        ]
-      }
-    end
-    let(:product) { instance_double(Spree::Product, id: 1, public_metadata: public_metadata) }
+    let(:product) { instance_double(Spree::Product, id: 1) }
 
     def tags_output
       service.instance_variable_set(:@metafields_with_keys, { 1 => metafields_and_tags })
@@ -357,12 +327,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         'c:stones_color=Niebieski / swiss blue', 'c:stones_color=Bezbarwny'
       )
     end
-
-    it 'maps stone hashes to c:stones / c:stones_color and drops class and weight' do
-      output = tags_output.join("\n")
-
-      expect(output).not_to include('g:stone=', 'c:color=', 'c:class=', 'c:weight=')
-    end
   end
 
   describe 'one item per variant sku' do
@@ -385,7 +349,6 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         in_stock?: on_hand.positive?,
         total_on_hand: on_hand,
         price_in: price,
-        public_metadata: { 'images' => [{ 'url' => 'img.jpg' }] },
         height: nil,
         width: nil,
         depth: nil
@@ -401,6 +364,8 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     before do
       service.instance_variable_set(:@store, store)
       service.instance_variable_set(:@locale, 'pl')
+      # An empty batch: loaded, holding nothing, so no read falls back to a query.
+      service.instance_variable_set(:@feed_metafields, {})
     end
 
     it 'sends the variant sku as both g:id and g:sku' do
@@ -541,22 +506,22 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
   describe 'price fields' do
     let(:product) { instance_double(Spree::Product) }
-    let(:variant) { instance_double(Spree::Variant, public_metadata: public_metadata) }
     let(:price) do
       instance_double(
         Spree::Price,
         amount: 100,
         compare_at_price: 150,
-        variant: variant
+        variant_id: 7
       )
     end
 
     before do
       service.instance_variable_set(:@promotion_ids, [])
+      service.instance_variable_set(:@feed_metafields, feed_metafields)
     end
 
     context 'without an omnibus price' do
-      let(:public_metadata) { {} }
+      let(:feed_metafields) { {} }
 
       it 'does not generate an empty omnibus price tag' do
         xml = Builder::XmlMarkup.new
@@ -570,7 +535,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     end
 
     context 'with an omnibus price' do
-      let(:public_metadata) { { 'omnibus_directive_price' => 120 } }
+      let(:feed_metafields) { { ['Spree::Variant', 7] => { 'pim.omnibus_directive_price' => '120' } } }
 
       it 'generates the omnibus price tag' do
         xml = Builder::XmlMarkup.new
