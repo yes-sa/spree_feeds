@@ -89,6 +89,8 @@ module SpreeFeeds
           xml.tag!('c:variant_id', variant.id)
           xml.tag!('c:model_sku', model_sku(variant.sku))
           xml.tag!('g:item_group_id', "#{@store.id}-#{product.id}")
+          variant_completion_time = completion_time(variant)
+          xml.tag!('c:completion_time', variant_completion_time) if variant_completion_time.present?
 
           dimensions(variant, xml)
         end
@@ -110,6 +112,8 @@ module SpreeFeeds
           # A product without variants is sold through its master variant
           xml.tag!('c:variant_id', product.master.id)
           xml.tag!('c:model_sku', model_sku(product.sku))
+          master_completion_time = completion_time(product.master)
+          xml.tag!('c:completion_time', master_completion_time) if master_completion_time.present?
 
           dimensions(product, xml)
         end
@@ -163,8 +167,8 @@ module SpreeFeeds
           xml.tag!('g:price', "#{price_obj.compare_at_price} #{currency}")
           xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
 
-          omnibus_price = price_obj.variant&.public_metadata&.fetch('omnibus_directive_price', nil)
-          xml.tag!('g:omnibus_price', "#{omnibus_price} #{currency}") if omnibus_price.present?
+          omnibus = omnibus_price(price_obj)
+          xml.tag!('g:omnibus_price', "#{omnibus} #{currency}") if omnibus.present?
         end
 
         # Availability follows the stock entries, so in_stock always comes with a positive quantity.
