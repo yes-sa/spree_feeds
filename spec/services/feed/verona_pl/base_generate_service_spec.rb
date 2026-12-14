@@ -257,10 +257,10 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::BaseGenerateService do
 
     # Only 'subtype' is whitelisted; the per-type keys become it after loading,
     # so the whitelist query must not drop them.
-    it 'loads a per-type subtype metafield and sends it as c:subtype' do
+    it 'loads a per-type subtype metafield and sends it as c:subcategory' do
       set_property(product, 'pim', 'subtype_rings', 'obrączka')
 
-      expect(properties_xml(product.reload)).to include('<c:subtype>Obrączka</c:subtype>')
+      expect(properties_xml(product.reload)).to include('<c:subcategory>Obrączka</c:subcategory>')
     end
 
     it 'leaves out a key the feed does not whitelist' do
