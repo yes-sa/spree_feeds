@@ -550,12 +550,6 @@ module SpreeFeeds
 
           [klass.name, obj.id]
         end
-
-        def wrap_cdata(value)
-          return if value.blank?
-
-          "<![CDATA[ #{value} ]]>"
-        end
       end
     end
   end
