@@ -46,24 +46,32 @@ module SpreeFeeds
 
         # A product with variants is sent only as its variants: the master SKU of a sized product is
         # virtual (size 00). A product without variants is sold through its master, whose SKU is real.
+        #
+        # Spree 6 has no master: a 5.x simple product's master is its default variant (same row and id), and
+        # "with variants" means variants carrying option values (5.x: any variant besides the master;
+        # Spree 6 +has_variants?+ means more than one variant).
         def product_body(product, currency, xml_builder)
           I18n.with_locale(@locale) do
             categories = additional_category_pairs(product)
 
-            if product.has_variants?
+            if option_variants(product).any?
               build_variants_xml(product, xml_builder, currency, categories)
             elsif eligible_price?(product, currency)
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
-                attributes_xml(xml, product, categories, variant_completion_days_pairs(product.master))
+                attributes_xml(xml, product, categories, variant_completion_days_pairs(product.default_variant))
               end
             end
           end
         end
 
+        def option_variants(product)
+          product.variants.to_a.select { |variant| variant.option_values.any? }
+        end
+
         # One item per SKU, so g:id and g:sku are always the same value.
         def build_variants_xml(product, xml_builder, currency, categories)
-          variants = product.variants.to_a.select { |variant| variant.sku.present? }
+          variants = option_variants(product).select { |variant| variant.sku.present? }
 
           variants_to_feed(variants).each do |variant|
             next unless eligible_price?(variant, currency)
@@ -115,10 +123,10 @@ module SpreeFeeds
           availability_xml(xml, feed_quantity(product))
           price_tags_xml(xml, product.price_in(currency), product, currency)
           xml.tag!('g:sku', product.sku)
-          # A product without variants is sold through its master variant
-          xml.tag!('c:variant_id', product.master.id)
+          # A product without variants is sold through its master variant (Spree 6: the default variant)
+          xml.tag!('c:variant_id', product.default_variant.id)
           xml.tag!('c:model_sku', model_sku(product.sku))
-          master_completion_time = completion_time(product.master)
+          master_completion_time = completion_time(product.default_variant)
           xml.tag!('c:completion_time', master_completion_time) if master_completion_time.present?
 
           dimensions(product, xml)
@@ -192,9 +200,14 @@ module SpreeFeeds
           xml.tag!('c:quantity', quantity)
         end
 
+        # Spree 6 StockLevel (5.x StockItem); a product sums its variants' levels.
+        def stock_levels_of(item)
+          item.respond_to?(:stock_levels) ? item.stock_levels : item.stock_items
+        end
+
         def feed_quantity(item)
           quantity = item.total_on_hand
-          quantity = item.stock_items.sum(&:count_on_hand) unless quantity.finite?
+          quantity = stock_levels_of(item).sum(&:count_on_hand) unless quantity.finite?
 
           [quantity.to_i, 0].max
         end

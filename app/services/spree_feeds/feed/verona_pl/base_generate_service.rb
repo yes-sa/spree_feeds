@@ -49,6 +49,10 @@ module SpreeFeeds
         VARIANT_NAMESPACE = 'variant'
         COMPLETION_TIME_KEY = 'days_completion_time'
 
+        # Spree 6 custom fields (Spree 5 metafields): raw value column, read without the typed models.
+        FIELDS_TABLE = 'spree_custom_fields'.freeze
+        DEFINITIONS_TABLE = 'spree_custom_field_definitions'.freeze
+
         # Which metafields to batch-load per product batch, by resource type.
         FEED_METAFIELDS = {
           'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY]],
@@ -62,7 +66,20 @@ module SpreeFeeds
           @locale = locale
         end
 
+        # Spree 6 keeps the store's own-locale content in the base columns and reads them only for
+        # +Spree::Current.content_locale+, which a request sets and a rake task does not (it would be the app's
+        # default locale, en). Collections migrated from 5.x taxons have no translation rows, so without this
+        # their names and permalinks read nil and g:additional_category loses every category.
         def call
+          content_locale = ::Spree::Current.respond_to?(:with_content_locale) ? @store.default_locale : nil
+          return generate unless content_locale
+
+          ::Spree::Current.with_content_locale(content_locale) { generate }
+        end
+
+        private
+
+        def generate
           puts "Generating feed for #{@store.code} (#{@locale})"
 
           progress_bar = new_bar
@@ -88,18 +105,40 @@ module SpreeFeeds
           end
         end
 
-        private
-
         # Every taxon the product is in, with its parents: Biżuteria > Pierścionki > Zaręczynowe sends
         # Biżuteria, Pierścionki and Zaręczynowe. Roots only name the taxonomy (e.g. Kategorie) and are skipped.
+        #
+        # Spree 6: 5.x taxons are categories (manual) and collections (automatic, flat). Both kept their 5.x
+        # permalink path (`bizuteria/pierscionki/zareczynowe`), so a node's parents are the categories and
+        # collections at each prefix of it; the root (first segment) is skipped, as before.
         def additional_category_pairs(product)
-          product.taxons.flat_map { |taxon| taxon_names(taxon) }.uniq.map { |name| ['g:additional_category', name] }
+          taxon_nodes(product).flat_map { |node| taxon_names(node) }.uniq.map { |name| ['g:additional_category', name] }
+        end
+
+        def taxon_nodes(product)
+          product.categories.to_a + product.collections.to_a
         end
 
         # Names are read in the feed locale; the service is built per locale, so the cache is too.
-        def taxon_names(taxon)
+        def taxon_names(node)
           @taxon_names ||= {}
-          @taxon_names[taxon.id] ||= taxon.self_and_ancestors.where.not(parent_id: nil).map(&:name).compact_blank
+          @taxon_names[node.permalink] ||= begin
+            segments = node.permalink.to_s.split('/')
+            (2..segments.size).filter_map { |length| node_name(taxon_node_by_permalink(segments.first(length).join('/'))) }
+          end
+        end
+
+        def taxon_node_by_permalink(permalink)
+          @taxon_nodes_by_permalink ||= (::Spree::Collection.where(store_id: @store.id).to_a +
+                                         ::Spree::Category.where(store_id: @store.id).to_a).reverse.index_by(&:permalink)
+          @taxon_nodes_by_permalink[permalink]
+        end
+
+        # The translated name, else the base column (5.x data keeps names there).
+        def node_name(node)
+          return if node.nil?
+
+          (node.name.presence || node.read_attribute(:name)).presence
         end
 
         def build_xml(product)
@@ -199,7 +238,7 @@ module SpreeFeeds
         def obj_on_sale(product, price_obj)
           if promotion_ids.present?
             defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present? &&
-              product.taxons.where(id: promotion_ids).any?
+              in_promotion_taxon?(product)
           else
             defined?(price_obj.compare_at_price) && price_obj.compare_at_price.present?
           end
@@ -351,17 +390,17 @@ module SpreeFeeds
         # product type (subtype_rings, ...) and become the whitelisted +subtype+
         # only in +attribute_key+, so they are matched by prefix.
         def metafield_attributes(product_ids)
-          ::Spree::Metafield
+          ::Spree::CustomField
             .where(resource_type: 'Spree::Product', resource_id: product_ids)
-            .joins(:metafield_definition)
+            .joins(:custom_field_definition)
             .where(
-              'spree_metafield_definitions.key IN (?) OR spree_metafield_definitions.key LIKE ?',
+              "#{DEFINITIONS_TABLE}.key IN (?) OR #{DEFINITIONS_TABLE}.key LIKE ?",
               valid_property_names, "#{SUBTYPE_KEY}%"
             )
             .pluck(
-              'spree_metafields.resource_id',
-              'spree_metafield_definitions.key',
-              'spree_metafields.value'
+              "#{FIELDS_TABLE}.resource_id",
+              "#{DEFINITIONS_TABLE}.key",
+              "#{FIELDS_TABLE}.value"
             )
             .group_by(&:first)
             .transform_values do |entries|
@@ -444,6 +483,18 @@ module SpreeFeeds
           @promotion_ids ||= ENV['PROMOTIONS_TAXON_IDS']&.split(',')&.map(&:to_i)
         end
 
+        # PROMOTIONS_TAXON_IDS holds 5.x taxon ids. Categories kept their ids; automatic taxons became
+        # collections with new ids and are found through the 5.x slug history of the taxon (its permalink).
+        def in_promotion_taxon?(product)
+          product.categories.where(id: promotion_ids).exists? ||
+            product.collections.where(permalink: promotion_collection_permalinks).exists?
+        end
+
+        def promotion_collection_permalinks
+          @promotion_collection_permalinks ||=
+            FriendlyId::Slug.where(sluggable_type: 'Spree::Taxon', sluggable_id: promotion_ids).pluck(:slug)
+        end
+
         # @param
         # obj [Spree::Product, Spree::Variant]
         # index [Integer]
@@ -492,11 +543,11 @@ module SpreeFeeds
         def resource_metafield((resource_type, resource_id), namespace, key)
           return @feed_metafields.dig([resource_type, resource_id], "#{namespace}.#{key}") if @feed_metafields
 
-          ::Spree::Metafield
-            .joins(:metafield_definition)
+          ::Spree::CustomField
+            .joins(:custom_field_definition)
             .where(resource_type: resource_type, resource_id: resource_id)
-            .find_by(spree_metafield_definitions: { namespace: namespace, key: key })
-            &.value
+            .where(DEFINITIONS_TABLE => { namespace: namespace, key: key })
+            .pick("#{FIELDS_TABLE}.value")
         end
 
         def fetch_feed_metafields(products)
@@ -519,18 +570,18 @@ module SpreeFeeds
         def metafield_rows(resource_type, ids, pairs)
           return [] if pairs.empty?
 
-          base = ::Spree::Metafield
-                 .joins(:metafield_definition)
+          base = ::Spree::CustomField
+                 .joins(:custom_field_definition)
                  .where(resource_type: resource_type, resource_id: ids)
 
           pairs
-            .map { |namespace, key| base.where(spree_metafield_definitions: { namespace: namespace, key: key }) }
+            .map { |namespace, key| base.where(DEFINITIONS_TABLE => { namespace: namespace, key: key }) }
             .reduce(:or)
             .pluck(
-              'spree_metafields.resource_id',
-              'spree_metafield_definitions.namespace',
-              'spree_metafield_definitions.key',
-              'spree_metafields.value'
+              "#{FIELDS_TABLE}.resource_id",
+              "#{DEFINITIONS_TABLE}.namespace",
+              "#{DEFINITIONS_TABLE}.key",
+              "#{FIELDS_TABLE}.value"
             )
         end
 
