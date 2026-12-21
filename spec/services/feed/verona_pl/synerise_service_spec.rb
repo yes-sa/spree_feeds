@@ -437,7 +437,10 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     let(:store) { instance_double(Spree::Store, id: 1, storefront_url: 'https://verona.pl') }
     let(:price) { instance_double(Spree::Price, amount: 100, compare_at_price: nil) }
     let(:product) do
-      instance_double(Spree::Product, id: 2, name: 'Pierścionek', description: 'Opis', slug: 'pierscionek')
+      instance_double(
+        Spree::Product, id: 2, sku: 'PK12345-ZK000-000000-000', name: 'Pierścionek', description: 'Opis',
+                        slug: 'pierscionek'
+      )
     end
 
     def option_value(type, name)
@@ -704,6 +707,68 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
         expect(xml.target!).to include('<c:omnibus_price>120 PLN</c:omnibus_price>')
       end
+    end
+  end
+
+  # Reported by Synerise: every stone weight of one model (Julietta PZ01321-BB000-DIW000-D25/-D14/-D10)
+  # had its own g:item_group_id.
+  describe 'item group' do
+    let(:store) { Spree::Store.default || create(:store) }
+
+    def create_product_metafield(product, namespace, key, value)
+      definition = Spree::MetafieldDefinition.find_or_create_by!(
+        resource_type: 'Spree::Product', namespace: namespace, key: key
+      ) do |record|
+        record.name = key.titleize
+        record.metafield_type = 'Spree::Metafields::ShortText'
+        record.display_on = 'both'
+      end
+      Spree::Metafields::ShortText.create!(resource: product, metafield_definition: definition, value: value)
+    end
+
+    # { g:id => { tag => [values] } } for every item of the product
+    def items_for(product, product_attributes = [])
+      service.instance_variable_set(:@store, store)
+      service.instance_variable_set(:@locale, 'en')
+      service.instance_variable_set(:@metafields_with_keys, { product.id => product_attributes })
+      service.instance_variable_set(:@feed_metafields, service.send(:fetch_feed_metafields, [product]))
+      xml = Builder::XmlMarkup.new
+      service.send(:product_body, product, 'USD', xml)
+
+      xml.target!.scan(%r{<item>.*?</item>}m).to_h do |item|
+        tags = item.scan(%r{<([gc]:[a-z_]+)>([^<]*)</}).group_by(&:first).transform_values { |pairs| pairs.map(&:last) }
+        [item[%r{<g:id>([^<]*)</g:id>}, 1], tags]
+      end
+    end
+
+    it 'groups every stone weight of a model under the master SKU from PIM' do
+      skus = %w[PZ01321-BB000-DIW000-D25 PZ01321-BB000-DIW000-D14]
+      products = skus.map do |sku|
+        product = create(:product, sku: sku, price: 100)
+        create(:variant, product: product, sku: sku.sub('BB000', 'BB012'), price: 100)
+        create_product_metafield(product, 'pim', 'stone_group_sku', 'PZ01321-BB000-DIW000-000')
+        product.reload
+      end
+
+      group_ids = products.flat_map { |product| items_for(product).values.flat_map { |tags| tags['g:item_group_id'] } }
+
+      expect(group_ids).to eq(%w[PZ01321-BB000-DIW000-000 PZ01321-BB000-DIW000-000])
+    end
+
+    it 'groups a product without variants under the master SKU from PIM too' do
+      product = create(:product, sku: 'KZ17422-Z0000-CRW000-D10', price: 100)
+      create_product_metafield(product, 'pim', 'stone_group_sku', 'KZ17422-Z0000-CRW000-000')
+
+      expect(items_for(product.reload).dig('KZ17422-Z0000-CRW000-D10', 'g:item_group_id'))
+        .to eq(['KZ17422-Z0000-CRW000-000'])
+    end
+
+    it 'falls back to the product SKU without a master SKU from PIM' do
+      product = create(:product, sku: 'PK12345-ZK000-000000-000', price: 100)
+      create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+
+      expect(items_for(product.reload).dig('PK12345-ZK012-000000-000', 'g:item_group_id'))
+        .to eq(['PK12345-ZK000-000000-000'])
     end
   end
 end

@@ -48,10 +48,13 @@ module SpreeFeeds
         OMNIBUS_KEY = 'omnibus_directive_price'
         VARIANT_NAMESPACE = 'variant'
         COMPLETION_TIME_KEY = 'days_completion_time'
+        # The PIM parent SKU, shared by every stone weight of one model (the host application's
+        # ProductsWorker writes it from parent_sku); the feed groups items by it.
+        MASTER_SKU_KEY = 'stone_group_sku'.freeze
 
         # Which metafields to batch-load per product batch, by resource type.
         FEED_METAFIELDS = {
-          'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY]],
+          'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY], [PIM_NAMESPACE, MASTER_SKU_KEY]],
           'Spree::Variant' => [
             [PIM_NAMESPACE, IMAGES_KEY], [PIM_NAMESPACE, OMNIBUS_KEY], [VARIANT_NAMESPACE, COMPLETION_TIME_KEY]
           ]
@@ -472,6 +475,13 @@ module SpreeFeeds
 
         def completion_time(obj)
           feed_metafield(obj, VARIANT_NAMESPACE, COMPLETION_TIME_KEY).presence
+        end
+
+        # Every stone weight of one model (PZ01321-BB000-DIW000-D25, -D14, ...) is a product of its
+        # own; PIM's master SKU (PZ01321-BB000-DIW000-000) ties them together. A product without
+        # one is its own group.
+        def item_group_id(product)
+          resource_metafield(['Spree::Product', product.id], PIM_NAMESPACE, MASTER_SKU_KEY).presence || product.sku
         end
 
         # The Omnibus directive price PIM sends per variant (PricesWorker in the
