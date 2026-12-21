@@ -34,8 +34,16 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         'material_color' => 'c:material_color',
         'simple_type' => 'g:product_type',
         'style' => 'c:style',
-        'length' => 'c:length'
+        'length' => 'c:length',
+        'ore' => 'c:metal',
+        'ores' => 'c:metal',
+        'themes' => 'c:themes'
       )
+    end
+
+    # ore_color is the metal's colour ("żółty"), not the metal: Synerise read it as c:metal.
+    it 'does not send the metal colour' do
+      expect(service.send(:valid_property_names)).not_to include('ore_color')
     end
 
     it 'still rejects nil placeholders and attributes outside the allowlist' do
@@ -80,6 +88,39 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       expect(xml.target!).to include('<g:title>', '<g:link>', '<g:description>')
     end
 
+    # What an importer reads after parsing the XML, for a product and for a variant item.
+    def imported_fields(product)
+      variant = instance_double(
+        Spree::Variant, id: 502, sku: 'AB12345-14', total_on_hand: 1, price_in: price, height: nil, width: nil, depth: nil
+      )
+
+      { product_xml: [product], variant_xml: [variant, product] }.map do |method, records|
+        xml = Builder::XmlMarkup.new
+        arguments = method == :product_xml ? [*records, xml] : [xml, *records]
+        service.send(method, *arguments, 'PLN')
+        item = Nokogiri::XML("<item xmlns:g='g' xmlns:c='c'>#{xml.target!}</item>", &:strict)
+        %w[link title description].to_h { |field| [field, item.at_xpath("//g:#{field}").text] }
+      end
+    end
+
+    it 'sends link, title and description as plain values, without a literal CDATA wrapper' do
+      allow(product).to receive_messages(name: 'Pierścionek "A" & B', description: '<p>Opis & więcej</p>')
+
+      expect(imported_fields(product)).to all(
+        eq(
+          'link' => 'https://verona.pl/pl/products/produkt',
+          'title' => 'Pierścionek "A" & B',
+          'description' => '<p>Opis & więcej</p>'
+        )
+      )
+    end
+
+    it 'sends an empty description when the product has none' do
+      allow(product).to receive(:description).and_return(nil)
+
+      expect(imported_fields(product)).to all(include('description' => ''))
+    end
+
     it 'includes the master variant id for a product without variants' do
       xml = Builder::XmlMarkup.new
 
@@ -93,7 +134,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
       service.send(:product_xml, product, xml, 'PLN')
 
-      expect(xml.target!).to include('<g:quantity>12</g:quantity>')
+      expect(xml.target!).to include('<c:quantity>12</c:quantity>')
     end
 
     it 'includes zero quantity for an out-of-stock product' do
@@ -104,7 +145,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
       expect(xml.target!).to include(
         '<g:availability>out_of_stock</g:availability>',
-        '<g:quantity>0</g:quantity>'
+        '<c:quantity>0</c:quantity>'
       )
     end
 
@@ -125,7 +166,60 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
       service.send(:variant_xml, xml, variant, product, 'PLN')
 
-      expect(xml.target!).to include('<g:quantity>23</g:quantity>')
+      expect(xml.target!).to include('<c:quantity>23</c:quantity>')
+    end
+
+    it 'sends the hover image in the c namespace' do
+      images = [{ 'url' => 'https://cdn/1.jpg' }, { 'url' => 'https://cdn/2.jpg' }].to_json
+      service.instance_variable_set(:@feed_metafields, { ['Spree::Variant', 502] => { 'pim.images' => images } })
+      allow(service).to receive(:resource_key).and_return(['Spree::Variant', 502])
+      xml = Builder::XmlMarkup.new
+
+      service.send(:product_xml, product, xml, 'PLN')
+
+      expect(xml.target!).to include(
+        '<g:image_link>https://cdn/1.jpg</g:image_link>',
+        '<c:hover_image_link>https://cdn/2.jpg</c:hover_image_link>'
+      )
+    end
+  end
+
+  describe 'brand' do
+    let(:store) { Spree::Store.default || create(:store) }
+
+    def brands_for(product)
+      service.instance_variable_set(:@store, store)
+      service.instance_variable_set(:@locale, 'en')
+      service.instance_variable_set(:@metafields_with_keys, service.send(:fetch_metafield_properties, [product]))
+      xml = Builder::XmlMarkup.new
+      service.send(:product_body, product, 'USD', xml)
+      xml.target!.scan(%r{<([gc]:brand)>([^<]*)</}).map { |tag, value| "#{tag}=#{value}" }
+    end
+
+    it 'sends the value of the brand tag as it is written' do
+      expect(brands_for(create(:product, price: 100, tag_list: ['brand/YES Love']))).to eq(['g:brand=YES Love'])
+    end
+
+    it 'sends VERONA when the product has no brand tag' do
+      expect(brands_for(create(:product, price: 100, tag_list: ['themes/basic']))).to eq(['g:brand=VERONA'])
+    end
+
+    it 'sends VERONA when the product has no tags at all' do
+      expect(brands_for(create(:product, price: 100))).to eq(['g:brand=VERONA'])
+    end
+
+    ['brand/', 'brand/nil', 'brand/brak'].each do |tag|
+      it "sends VERONA when the brand tag has no value (#{tag})" do
+        expect(brands_for(create(:product, price: 100, tag_list: [tag]))).to eq(['g:brand=VERONA'])
+      end
+    end
+
+    it 'sends the product brand with each of its variants' do
+      product = create(:product, price: 100, tag_list: ['brand/YES'])
+      create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+      create(:variant, product: product, sku: 'PK12345-ZK013-000000-000', price: 100)
+
+      expect(brands_for(product.reload)).to eq(['g:brand=YES', 'g:brand=YES'])
     end
   end
 
@@ -156,7 +250,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       )
 
       expect(output).to eq(
-        '<c:collection>Brakteaty</c:collection><c:color>Brązowy</c:color><g:themes>Testament</g:themes>'
+        '<c:collection>Brakteaty</c:collection><c:color>Brązowy</c:color><c:themes>Testament</c:themes>'
       )
     end
 
@@ -217,15 +311,30 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       xml.target!
     end
 
-    it 'sends every subtype_* tag as c:subtype' do
+    it 'sends every subtype_* tag as c:subcategory' do
       product = create(:product, tag_list: %w[subtype_rings/wielokamieniowy subtype_earrings/sztyfty subtype/klasyczny])
 
       expect(attributes_for(product)).to eq(
-        '<c:subtype>Wielokamieniowy</c:subtype><c:subtype>Sztyfty</c:subtype><c:subtype>Klasyczny</c:subtype>'
+        '<c:subcategory>Wielokamieniowy</c:subcategory><c:subcategory>Sztyfty</c:subcategory>' \
+        '<c:subcategory>Klasyczny</c:subcategory>'
       )
     end
 
-    it 'sends subtypes stored as metafields as c:subtype' do
+    it 'matches Subtype_ keys regardless of case' do
+      product = create(:product, tag_list: %w[Subtype_rings/sygnet SUBTYPE_earrings/kółka])
+
+      expect(attributes_for(product)).to eq(
+        '<c:subcategory>Sygnet</c:subcategory><c:subcategory>Kółka</c:subcategory>'
+      )
+    end
+
+    it 'sends a value coming both as a subtype and as a subcategory once' do
+      product = create(:product, tag_list: %w[subtype_rings/sygnet subcategory/Sygnet])
+
+      expect(attributes_for(product)).to eq('<c:subcategory>Sygnet</c:subcategory>')
+    end
+
+    it 'sends subtypes stored as metafields as c:subcategory' do
       service.instance_variable_set(
         :@metafields_with_keys,
         { 1 => [{ key: 'subtype_rings', value: 'obrączka' }, { key: 'subtype_necklaces', value: 'celebrytka' }] }
@@ -235,7 +344,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
       service.send(:attributes_xml, xml, product)
 
-      expect(xml.target!).to eq('<c:subtype>Obrączka</c:subtype><c:subtype>Celebrytka</c:subtype>')
+      expect(xml.target!).to eq('<c:subcategory>Obrączka</c:subcategory><c:subcategory>Celebrytka</c:subcategory>')
     end
 
     it 'skips subtype placeholders' do
@@ -315,9 +424,9 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       expect(output).to eq(output.uniq)
       expect(output).to contain_exactly(
         'c:completion_days=3',
-        'g:metal=Srebro', 'g:metal=Srebro 925',
+        'c:metal=Srebro', 'c:metal=Srebro 925',
         'c:for_whom=Dla niej',
-        'g:themes=Basic',
+        'c:themes=Basic',
         'c:finish=Rodowane białe',
         'c:engraver=false',
         'c:occasion=Na prezent', 'c:occasion=Urodziny',
@@ -333,7 +442,10 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     let(:store) { instance_double(Spree::Store, id: 1, storefront_url: 'https://verona.pl') }
     let(:price) { instance_double(Spree::Price, amount: 100, compare_at_price: nil) }
     let(:product) do
-      instance_double(Spree::Product, id: 2, name: 'Pierścionek', description: 'Opis', slug: 'pierscionek')
+      instance_double(
+        Spree::Product, id: 2, sku: 'PK12345-ZK000-000000-000', name: 'Pierścionek', description: 'Opis',
+                        slug: 'pierscionek'
+      )
     end
 
     def option_value(type, name)
@@ -392,7 +504,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
       expect(variant_xml_output(sold_out, [sold_out, in_stock])).to include(
         '<g:availability>in_stock</g:availability>',
-        '<g:quantity>2</g:quantity>'
+        '<c:quantity>2</c:quantity>'
       )
     end
 
@@ -402,7 +514,7 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
       expect(variant_xml_output(variant)).to include(
         '<g:availability>out_of_stock</g:availability>',
-        '<g:quantity>0</g:quantity>'
+        '<c:quantity>0</c:quantity>'
       )
     end
   end
@@ -440,6 +552,62 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
       ids = feed_for(product).scan(%r{<g:id>([^<]*)</g:id>}).flatten
 
       expect(ids).to eq(['PK12345-ZK000-000000-000'])
+    end
+  end
+
+  describe 'completion days' do
+    let(:store) { Spree::Store.default || create(:store) }
+    let(:product) { create(:product, sku: 'PK12345-ZK000-000000-000', price: 100) }
+
+    def create_variant_metafield(variant, key, value)
+      definition = Spree::MetafieldDefinition.find_or_create_by!(
+        resource_type: 'Spree::Variant', namespace: 'variant', key: key
+      ) do |record|
+        record.name = key.titleize
+        record.metafield_type = 'Spree::Metafields::ShortText'
+        record.display_on = 'both'
+      end
+      Spree::Metafields::ShortText.create!(resource: variant, metafield_definition: definition, value: value)
+    end
+
+    # { g:id => [c:completion_days, ...] } for every item of the product
+    def completion_days_by_item(product, product_attributes = [])
+      service.instance_variable_set(:@store, store)
+      service.instance_variable_set(:@locale, 'en')
+      service.instance_variable_set(:@metafields_with_keys, { product.id => product_attributes })
+      service.instance_variable_set(:@feed_metafields, service.send(:fetch_feed_metafields, [product]))
+      xml = Builder::XmlMarkup.new
+      service.send(:product_body, product, 'USD', xml)
+
+      xml.target!.scan(%r{<item>.*?</item>}m).to_h do |item|
+        [item[%r{<g:id>([^<]*)</g:id>}, 1], item.scan(%r{<c:completion_days>([^<]*)</c:completion_days>}).flatten]
+      end
+    end
+
+    it 'sends the completion days of each variant, falling back to the product value' do
+      with_own_days = create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+      create(:variant, product: product, sku: 'PK12345-ZK013-000000-000', price: 100)
+      create_variant_metafield(with_own_days, 'days_completion_time', '5')
+
+      expect(completion_days_by_item(product.reload, [{ key: 'completion_days', value: '3' }])).to eq(
+        'PK12345-ZK012-000000-000' => ['5'],
+        'PK12345-ZK013-000000-000' => ['3']
+      )
+    end
+
+    it 'sends the completion days of the master for a product without variants' do
+      create_variant_metafield(product.master, 'days_completion_time', '10')
+
+      expect(completion_days_by_item(product.reload)).to eq('PK12345-ZK000-000000-000' => ['10'])
+    end
+
+    it 'skips a placeholder completion days value of a variant' do
+      variant = create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+      create_variant_metafield(variant, 'days_completion_time', 'brak')
+
+      expect(completion_days_by_item(product.reload, [{ key: 'completion_days', value: '3' }])).to eq(
+        'PK12345-ZK012-000000-000' => ['3']
+      )
     end
   end
 
@@ -542,8 +710,83 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
 
         service.send(:price_tags_xml, xml, price, product, 'PLN')
 
-        expect(xml.target!).to include('<g:omnibus_price>120 PLN</g:omnibus_price>')
+        expect(xml.target!).to include('<c:omnibus_price>120 PLN</c:omnibus_price>')
       end
+    end
+  end
+
+  # Reported by Synerise: c:metal carried the metal colour, and every stone weight of one model
+  # (Julietta PZ01321-BB000-DIW000-D25/-D14/-D10) had its own g:item_group_id.
+  describe 'metal and item group' do
+    let(:store) { Spree::Store.default || create(:store) }
+
+    def create_product_metafield(product, namespace, key, value)
+      definition = Spree::MetafieldDefinition.find_or_create_by!(
+        resource_type: 'Spree::Product', namespace: namespace, key: key
+      ) do |record|
+        record.name = key.titleize
+        record.metafield_type = 'Spree::Metafields::ShortText'
+        record.display_on = 'both'
+      end
+      Spree::Metafields::ShortText.create!(resource: product, metafield_definition: definition, value: value)
+    end
+
+    # { g:id => { tag => [values] } } for every item of the product
+    def items_for(product, product_attributes = [])
+      service.instance_variable_set(:@store, store)
+      service.instance_variable_set(:@locale, 'en')
+      service.instance_variable_set(:@metafields_with_keys, { product.id => product_attributes })
+      service.instance_variable_set(:@feed_metafields, service.send(:fetch_feed_metafields, [product]))
+      xml = Builder::XmlMarkup.new
+      service.send(:product_body, product, 'USD', xml)
+
+      xml.target!.scan(%r{<item>.*?</item>}m).to_h do |item|
+        tags = item.scan(%r{<([gc]:[a-z_]+)>([^<]*)</}).group_by(&:first).transform_values { |pairs| pairs.map(&:last) }
+        [item[%r{<g:id>([^<]*)</g:id>}, 1], tags]
+      end
+    end
+
+    # Reported by Synerise: KZ17422-Z0000-CRW000-000 had c:metal "żółty" (the metal colour).
+    it 'sends the metal from ore and leaves the metal colour out' do
+      product = create(:product, sku: 'KZ17422-Z0000-CRW000-000', price: 100)
+      attributes = [
+        { key: 'ore', value: 'Złoto 585' },
+        { key: 'ore', value: 'złoto 585' },
+        { key: 'ore_color', value: 'żółty' },
+        { key: 'ores', value: 'nil' }
+      ]
+
+      expect(items_for(product, attributes).dig('KZ17422-Z0000-CRW000-000', 'c:metal')).to eq(['Złoto 585'])
+    end
+
+    it 'groups every stone weight of a model under the master SKU from PIM' do
+      skus = %w[PZ01321-BB000-DIW000-D25 PZ01321-BB000-DIW000-D14]
+      products = skus.map do |sku|
+        product = create(:product, sku: sku, price: 100)
+        create(:variant, product: product, sku: sku.sub('BB000', 'BB012'), price: 100)
+        create_product_metafield(product, 'pim', 'stone_group_sku', 'PZ01321-BB000-DIW000-000')
+        product.reload
+      end
+
+      group_ids = products.flat_map { |product| items_for(product).values.flat_map { |tags| tags['g:item_group_id'] } }
+
+      expect(group_ids).to eq(%w[PZ01321-BB000-DIW000-000 PZ01321-BB000-DIW000-000])
+    end
+
+    it 'groups a product without variants under the master SKU from PIM too' do
+      product = create(:product, sku: 'KZ17422-Z0000-CRW000-D10', price: 100)
+      create_product_metafield(product, 'pim', 'stone_group_sku', 'KZ17422-Z0000-CRW000-000')
+
+      expect(items_for(product.reload).dig('KZ17422-Z0000-CRW000-D10', 'g:item_group_id'))
+        .to eq(['KZ17422-Z0000-CRW000-000'])
+    end
+
+    it 'falls back to the product SKU without a master SKU from PIM' do
+      product = create(:product, sku: 'PK12345-ZK000-000000-000', price: 100)
+      create(:variant, product: product, sku: 'PK12345-ZK012-000000-000', price: 100)
+
+      expect(items_for(product.reload).dig('PK12345-ZK012-000000-000', 'g:item_group_id'))
+        .to eq(['PK12345-ZK000-000000-000'])
     end
   end
 end

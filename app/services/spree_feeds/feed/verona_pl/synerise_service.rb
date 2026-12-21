@@ -5,15 +5,23 @@ module SpreeFeeds
         private
 
         VALID_METAFIELD_DEFINITIONS_KEYS = %w[
-          simple_type ores ore_color finish finish_color stones
+          simple_type ore ores finish finish_color stones
           color for_whom themes style occasion collection quality milessimal_fineness tangle_type earring_clasp rozmiar
           possible_engraver metal days_completion_time subcategory material_color fineness main_color stones_color
           stones_type completion_days length lenght additional_category subtype
         ].freeze
 
+        BRAND_KEY = 'brand'.freeze
+        DEFAULT_BRAND = 'VERONA'.freeze
+
+        # The metal comes as "ore" from PIM ("Złoto 585"); older data has "ores". ore_color is the
+        # metal's colour ("żółty"), not the metal, and is not sent at all.
         TAG_ATTRIBUTE_MAPPING = {
+          'ore' => 'c:metal',
+          'ores' => 'c:metal',
+          'themes' => 'c:themes',
           'subcategory' => 'c:subcategory',
-          'subtype' => 'c:subtype',
+          'subtype' => 'c:subcategory',
           'material_color' => 'c:material_color',
           'milessimal_fineness' => 'c:fineness',
           'fineness' => 'c:fineness',
@@ -35,7 +43,7 @@ module SpreeFeeds
         }.freeze
 
         MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS = %w[
-          ores stones for_whom themes style occasion
+          ore ores stones for_whom themes style occasion
         ].freeze
 
         # A product with variants is sent only as its variants: the master SKU of a sized product is
@@ -49,7 +57,7 @@ module SpreeFeeds
             elsif eligible_price?(product, currency)
               xml_builder.item do |xml|
                 product_xml(product, xml, currency)
-                attributes_xml(xml, product, categories)
+                attributes_xml(xml, product, categories, variant_completion_days_pairs(product.master))
               end
             end
           end
@@ -65,7 +73,7 @@ module SpreeFeeds
             xml_builder.item do |xml|
               variant_xml(xml, variant, product, currency, variants.select { |v| v.sku == variant.sku })
               variant_options_xml(xml, variant)
-              attributes_xml(xml, product, categories)
+              attributes_xml(xml, product, categories, variant_completion_days_pairs(variant))
             end
           end
         end
@@ -76,19 +84,19 @@ module SpreeFeeds
           quantity = stock_variants.sum { |stock_variant| feed_quantity(stock_variant) }
 
           xml.tag!('g:id', variant.sku)
-          xml.tag!('g:brand', I18n.t('brand_name'))
+          xml.tag!('g:brand', brand_name(product))
           xml.tag!('g:gender', 'unisex')
-          xml.tag!('g:title', wrap_cdata(product.name))
-          xml.tag!('g:link', wrap_cdata("#{@store.storefront_url}/#{@locale}/products/#{slug}"))
-          xml.tag!('g:description', wrap_cdata(product.description))
+          xml.tag!('g:title', product.name)
+          xml.tag!('g:link', "#{@store.storefront_url}/#{@locale}/products/#{slug}")
+          xml.tag!('g:description', product.description)
           xml.tag!('g:image_link', image_url(variant, 0))
-          xml.tag!('g:hover_image_link', image_url(variant, 1))
+          xml.tag!('c:hover_image_link', image_url(variant, 1))
           availability_xml(xml, quantity)
           price_tags_xml(xml, variant.price_in(currency), product, currency)
           xml.tag!('g:sku', variant.sku)
           xml.tag!('c:variant_id', variant.id)
           xml.tag!('c:model_sku', model_sku(variant.sku))
-          xml.tag!('g:item_group_id', "#{@store.id}-#{product.id}")
+          xml.tag!('g:item_group_id', item_group_id(product))
           variant_completion_time = completion_time(variant)
           xml.tag!('c:completion_time', variant_completion_time) if variant_completion_time.present?
 
@@ -99,19 +107,20 @@ module SpreeFeeds
           slug = I18n.with_locale(I18n.locale) { product.slug }
 
           xml.tag!('g:id', product.sku)
-          xml.tag!('g:brand', I18n.t('brand_name'))
+          xml.tag!('g:brand', brand_name(product))
           xml.tag!('g:gender', 'unisex')
-          xml.tag!('g:title', wrap_cdata(product.name))
-          xml.tag!('g:link', wrap_cdata("#{@store.storefront_url}/#{@locale}/products/#{slug}"))
-          xml.tag!('g:description', wrap_cdata(product.description))
+          xml.tag!('g:title', product.name)
+          xml.tag!('g:link', "#{@store.storefront_url}/#{@locale}/products/#{slug}")
+          xml.tag!('g:description', product.description)
           xml.tag!('g:image_link', image_url(product, 0))
-          xml.tag!('g:hover_image_link', image_url(product, 1))
+          xml.tag!('c:hover_image_link', image_url(product, 1))
           availability_xml(xml, feed_quantity(product))
           price_tags_xml(xml, product.price_in(currency), product, currency)
           xml.tag!('g:sku', product.sku)
           # A product without variants is sold through its master variant
           xml.tag!('c:variant_id', product.master.id)
           xml.tag!('c:model_sku', model_sku(product.sku))
+          xml.tag!('g:item_group_id', item_group_id(product))
           master_completion_time = completion_time(product.master)
           xml.tag!('c:completion_time', master_completion_time) if master_completion_time.present?
 
@@ -134,6 +143,15 @@ module SpreeFeeds
               xml.tag!("c:custom_label_#{option_name}", ops.name)
             end
           end
+        end
+
+        # Brand comes from the "brand/XXX" tag and keeps its spelling. Products without the tag, or with
+        # a placeholder in it ("brand/nil"), are Verona's own.
+        def brand_name(product)
+          properties = Array((@metafields_with_keys || {})[product.id])
+          brands = properties.filter_map { |property| property[:value].strip if property[:key] == BRAND_KEY }
+
+          brands.find { |brand| !invalid_value?(brand) } || DEFAULT_BRAND
         end
 
         def model_sku(sku)
@@ -168,13 +186,13 @@ module SpreeFeeds
           xml.tag!('g:sale_price', "#{price_obj.amount} #{currency}")
 
           omnibus = omnibus_price(price_obj)
-          xml.tag!('g:omnibus_price', "#{omnibus} #{currency}") if omnibus.present?
+          xml.tag!('c:omnibus_price', "#{omnibus} #{currency}") if omnibus.present?
         end
 
         # Availability follows the stock entries, so in_stock always comes with a positive quantity.
         def availability_xml(xml, quantity)
           xml.tag!('g:availability', quantity.positive? ? 'in_stock' : 'out_of_stock')
-          xml.tag!('g:quantity', quantity)
+          xml.tag!('c:quantity', quantity)
         end
 
         def feed_quantity(item)

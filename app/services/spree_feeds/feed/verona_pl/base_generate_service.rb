@@ -20,10 +20,10 @@ module SpreeFeeds
         BOOLEAN_KEYS = %w[possible_engraver].freeze
         BOOLEAN_STRINGS = %w[true false].freeze
 
-        # Subtypes come per product type (subtype_rings/wielokamieniowy, subtype_earrings/...),
-        # Synerise gets them all as one attribute.
+        # Subtypes come per product type (subtype_rings/wielokamieniowy, Subtype_earrings/...),
+        # Synerise gets them all as one attribute, c:subcategory. Matched case-insensitively.
         SUBTYPE_KEY = 'subtype'.freeze
-        SUBTYPE_KEY_PATTERN = /\Asubtype/
+        SUBTYPE_KEY_PATTERN = /\Asubtype/i
 
         # Plain product tags (without "key/value") sent as additional_category, matched case-insensitively.
         ADDITIONAL_CATEGORY_TAGS = { 'bestsellery' => 'Bestsellery', 'nowości' => 'Nowości' }.freeze
@@ -48,10 +48,13 @@ module SpreeFeeds
         OMNIBUS_KEY = 'omnibus_directive_price'
         VARIANT_NAMESPACE = 'variant'
         COMPLETION_TIME_KEY = 'days_completion_time'
+        # The PIM parent SKU, shared by every stone weight of one model (the host application's
+        # ProductsWorker writes it from parent_sku); the feed groups items by it.
+        MASTER_SKU_KEY = 'stone_group_sku'.freeze
 
         # Which metafields to batch-load per product batch, by resource type.
         FEED_METAFIELDS = {
-          'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY]],
+          'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY], [PIM_NAMESPACE, MASTER_SKU_KEY]],
           'Spree::Variant' => [
             [PIM_NAMESPACE, IMAGES_KEY], [PIM_NAMESPACE, OMNIBUS_KEY], [VARIANT_NAMESPACE, COMPLETION_TIME_KEY]
           ]
@@ -221,11 +224,24 @@ module SpreeFeeds
         # extra_pairs (taxon categories) join the same list, so a "Bestsellery" tag and taxon is sent once.
         # Values are compared normalized and the first pair wins, so a metafield beats the same value
         # from a tag.
-        def attributes_xml(xml, product, extra_pairs = [])
+        # item_pairs belong to the item itself (a variant's completion days) and replace the product's
+        # pairs with the same tag, so the item never gets two different values of it.
+        def attributes_xml(xml, product, extra_pairs = [], item_pairs = [])
+          item_tags = item_pairs.map(&:first)
           pairs = metafield_attribute_pairs(product) + extra_pairs
+          pairs = pairs.reject { |xml_key, _| item_tags.include?(xml_key) } + item_pairs
           pairs
             .uniq { |xml_key, value| [xml_key, normalized_property_part(value)] }
             .each { |xml_key, value| xml.tag!(xml_key, value) }
+        end
+
+        # Completion days set on the variant itself (for a product without variants: its master),
+        # read from the variant metafield batch-loaded by +fetch_feed_metafields+.
+        def variant_completion_days_pairs(variant)
+          value = completion_time(variant)
+          return [] if invalid_property?(value, COMPLETION_TIME_KEY)
+
+          attribute_pairs(COMPLETION_TIME_KEY, [value])
         end
 
         # Metafields and tags loaded for the current batch by +fetch_metafield_properties+.
@@ -461,6 +477,13 @@ module SpreeFeeds
           feed_metafield(obj, VARIANT_NAMESPACE, COMPLETION_TIME_KEY).presence
         end
 
+        # Every stone weight of one model (PZ01321-BB000-DIW000-D25, -D14, ...) is a product of its
+        # own; PIM's master SKU (PZ01321-BB000-DIW000-000) ties them together. A product without
+        # one is its own group.
+        def item_group_id(product)
+          resource_metafield(['Spree::Product', product.id], PIM_NAMESPACE, MASTER_SKU_KEY).presence || product.sku
+        end
+
         # The Omnibus directive price PIM sends per variant (PricesWorker in the
         # host application writes it to pim.omnibus_directive_price). Spree's own
         # Price#prior_price is a different number: the lowest price of 30 days.
@@ -536,12 +559,6 @@ module SpreeFeeds
           klass = klass.base_class if klass.respond_to?(:base_class)
 
           [klass.name, obj.id]
-        end
-
-        def wrap_cdata(value)
-          return if value.blank?
-
-          "<![CDATA[ #{value} ]]>"
         end
       end
     end
