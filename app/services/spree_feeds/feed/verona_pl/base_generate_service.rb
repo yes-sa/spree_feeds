@@ -48,6 +48,13 @@ module SpreeFeeds
         OMNIBUS_KEY = 'omnibus_directive_price'
         VARIANT_NAMESPACE = 'variant'
         COMPLETION_TIME_KEY = 'days_completion_time'
+        # The PIM parent SKU, shared by every stone weight of one model (the host application's
+        # ProductsWorker writes it from parent_sku); the feed groups items by it.
+        MASTER_SKU_KEY = 'stone_group_sku'.freeze
+        # The product's own PIM key, the 5.x master SKU (sizes zeroed: AB12345-CD000-...); Spree 6
+        # keeps it in verona.master_sku (Verona::Pim::MasterSku in the host application).
+        PRODUCT_KEY_NAMESPACE = 'verona'.freeze
+        PRODUCT_KEY_KEY = 'master_sku'.freeze
 
         # Spree 6 custom fields (Spree 5 metafields): raw value column, read without the typed models.
         FIELDS_TABLE = 'spree_custom_fields'.freeze
@@ -55,7 +62,9 @@ module SpreeFeeds
 
         # Which metafields to batch-load per product batch, by resource type.
         FEED_METAFIELDS = {
-          'Spree::Product' => [[PIM_NAMESPACE, IMAGES_KEY]],
+          'Spree::Product' => [
+            [PIM_NAMESPACE, IMAGES_KEY], [PIM_NAMESPACE, MASTER_SKU_KEY], [PRODUCT_KEY_NAMESPACE, PRODUCT_KEY_KEY]
+          ],
           'Spree::Variant' => [
             [PIM_NAMESPACE, IMAGES_KEY], [PIM_NAMESPACE, OMNIBUS_KEY], [VARIANT_NAMESPACE, COMPLETION_TIME_KEY]
           ]
@@ -523,6 +532,17 @@ module SpreeFeeds
 
         def completion_time(obj)
           feed_metafield(obj, VARIANT_NAMESPACE, COMPLETION_TIME_KEY).presence
+        end
+
+        # Every stone weight of one model (PZ01321-BB000-DIW000-D25, -D14, ...) is a product of its
+        # own; PIM's master SKU (PZ01321-BB000-DIW000-000) ties them together. A product without
+        # one is its own group, keyed as on 5.x: by its PIM key, else by its SKU.
+        def item_group_id(product)
+          key = ['Spree::Product', product.id]
+
+          resource_metafield(key, PIM_NAMESPACE, MASTER_SKU_KEY).presence ||
+            resource_metafield(key, PRODUCT_KEY_NAMESPACE, PRODUCT_KEY_KEY).presence ||
+            product.sku
         end
 
         # The Omnibus directive price PIM sends per variant (PricesWorker in the

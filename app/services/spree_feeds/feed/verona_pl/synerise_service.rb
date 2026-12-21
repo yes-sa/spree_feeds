@@ -102,7 +102,7 @@ module SpreeFeeds
           xml.tag!('g:sku', variant.sku)
           xml.tag!('c:variant_id', variant.id)
           xml.tag!('c:model_sku', model_sku(variant.sku))
-          xml.tag!('g:item_group_id', "#{@store.id}-#{product.id}")
+          xml.tag!('g:item_group_id', item_group_id(product))
           variant_completion_time = completion_time(variant)
           xml.tag!('c:completion_time', variant_completion_time) if variant_completion_time.present?
 
@@ -126,6 +126,7 @@ module SpreeFeeds
           # A product without variants is sold through its master variant (Spree 6: the default variant)
           xml.tag!('c:variant_id', product.default_variant.id)
           xml.tag!('c:model_sku', model_sku(product.sku))
+          xml.tag!('g:item_group_id', item_group_id(product))
           master_completion_time = completion_time(product.default_variant)
           xml.tag!('c:completion_time', master_completion_time) if master_completion_time.present?
 
