@@ -35,10 +35,15 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         'simple_type' => 'g:product_type',
         'style' => 'c:style',
         'length' => 'c:length',
+        'ore' => 'c:metal',
         'ores' => 'c:metal',
-        'ore_color' => 'c:metal',
         'themes' => 'c:themes'
       )
+    end
+
+    # ore_color is the metal's colour ("żółty"), not the metal: Synerise read it as c:metal.
+    it 'does not send the metal colour' do
+      expect(service.send(:valid_property_names)).not_to include('ore_color')
     end
 
     it 'still rejects nil placeholders and attributes outside the allowlist' do
@@ -710,9 +715,9 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
     end
   end
 
-  # Reported by Synerise: every stone weight of one model (Julietta PZ01321-BB000-DIW000-D25/-D14/-D10)
-  # had its own g:item_group_id.
-  describe 'item group' do
+  # Reported by Synerise: c:metal carried the metal colour, and every stone weight of one model
+  # (Julietta PZ01321-BB000-DIW000-D25/-D14/-D10) had its own g:item_group_id.
+  describe 'metal and item group' do
     let(:store) { Spree::Store.default || create(:store) }
 
     def create_product_metafield(product, namespace, key, value)
@@ -739,6 +744,19 @@ RSpec.describe SpreeFeeds::Feed::VeronaPl::SyneriseService do
         tags = item.scan(%r{<([gc]:[a-z_]+)>([^<]*)</}).group_by(&:first).transform_values { |pairs| pairs.map(&:last) }
         [item[%r{<g:id>([^<]*)</g:id>}, 1], tags]
       end
+    end
+
+    # Reported by Synerise: KZ17422-Z0000-CRW000-000 had c:metal "żółty" (the metal colour).
+    it 'sends the metal from ore and leaves the metal colour out' do
+      product = create(:product, sku: 'KZ17422-Z0000-CRW000-000', price: 100)
+      attributes = [
+        { key: 'ore', value: 'Złoto 585' },
+        { key: 'ore', value: 'złoto 585' },
+        { key: 'ore_color', value: 'żółty' },
+        { key: 'ores', value: 'nil' }
+      ]
+
+      expect(items_for(product, attributes).dig('KZ17422-Z0000-CRW000-000', 'c:metal')).to eq(['Złoto 585'])
     end
 
     it 'groups every stone weight of a model under the master SKU from PIM' do

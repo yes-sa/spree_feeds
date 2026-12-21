@@ -5,7 +5,7 @@ module SpreeFeeds
         private
 
         VALID_METAFIELD_DEFINITIONS_KEYS = %w[
-          simple_type ores ore_color finish finish_color stones
+          simple_type ore ores finish finish_color stones
           color for_whom themes style occasion collection quality milessimal_fineness tangle_type earring_clasp rozmiar
           possible_engraver metal days_completion_time subcategory material_color fineness main_color stones_color
           stones_type completion_days length lenght additional_category subtype
@@ -14,9 +14,11 @@ module SpreeFeeds
         BRAND_KEY = 'brand'.freeze
         DEFAULT_BRAND = 'VERONA'.freeze
 
+        # The metal comes as "ore" from PIM ("Złoto 585"); older data has "ores". ore_color is the
+        # metal's colour ("żółty"), not the metal, and is not sent at all.
         TAG_ATTRIBUTE_MAPPING = {
+          'ore' => 'c:metal',
           'ores' => 'c:metal',
-          'ore_color' => 'c:metal',
           'themes' => 'c:themes',
           'subcategory' => 'c:subcategory',
           'subtype' => 'c:subcategory',
@@ -41,7 +43,7 @@ module SpreeFeeds
         }.freeze
 
         MULTI_VALUE_METAFIELD_DEFINITIONS_KEYS = %w[
-          ores stones for_whom themes style occasion
+          ore ores stones for_whom themes style occasion
         ].freeze
 
         # A product with variants is sent only as its variants: the master SKU of a sized product is
